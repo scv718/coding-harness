@@ -1,0 +1,4 @@
+{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 98627, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 15280, "prompt_tokens": 2765}
+{"type": "tool_done", "turn": 2, "tool": "write_file", "ok": true, "args_preview": "{'path': 'tests/task0276_test.gd', 'content': '# tests/task0276_test.gd\\n\\nextends SceneTree\\n\\nfunc _init() -> void:\\n\\tprint(\"Starting TASK-027-6 test...\")\\n\\", "result_chars": 44}
+{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 7509, "prompt_tokens": 2972}

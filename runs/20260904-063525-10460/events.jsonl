@@ -1,0 +1,5 @@
+{"type": "llm_done", "turn": 8, "model": "qwen3-coder:30b", "duration_ms": 65342, "prompt_tokens": 3449}
+{"type": "tool_done", "turn": 8, "tool": "run_command", "ok": true, "args_preview": "{'command': 'dir tests'}", "result_chars": 13123}
+{"type": "llm_done", "turn": 9, "model": "qwen3-coder:30b", "duration_ms": 36058, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 10, "model": "qwen3-coder:30b", "duration_ms": 6090, "prompt_tokens": 2577}
+{"type": "tool_done", "turn": 10, "tool": "task_complete", "ok": true, "args_preview": "{'summary': 'The provided directory listing was analyzed but no file modifications were made. The task is complete as no actual changes were required.'}", "result_chars": 26}

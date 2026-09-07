@@ -1,0 +1,15 @@
+{
+  "status": "tool_loop_stalled",
+  "success": false,
+  "turns": 18,
+  "tool_events": 14,
+  "elapsed_seconds": 326.8,
+  "usage": {
+    "prompt_tokens": 53114,
+    "completion_tokens": 3885,
+    "total_tokens": 56999
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "(stopped: tool-loop stall detected - identical tool call 3x with no state change)"
+}

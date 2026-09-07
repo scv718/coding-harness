@@ -1,0 +1,24 @@
+{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 10277, "prompt_tokens": 3511}
+{"type": "tool_done", "turn": 3, "tool": "write_file", "ok": true, "args_preview": "{'path': 'tests/task0275_test.gd', 'content': 'extends \"res://tests/test_base.gd\"\\n\\nfunc test_potion_consume_once():\\n    # 테스트 로직 작성 예시\\n    var potion = Poti", "result_chars": 44}
+{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 3887, "prompt_tokens": 3715}
+{"type": "tool_done", "turn": 4, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 375}
+{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 3751, "prompt_tokens": 3860}
+{"type": "tool_done", "turn": 5, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4362}
+{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 8881, "prompt_tokens": 4087}
+{"type": "llm_done", "turn": 7, "model": "qwen3-coder:30b", "duration_ms": 8385, "prompt_tokens": 4070}
+{"type": "llm_done", "turn": 8, "model": "qwen3-coder:30b", "duration_ms": 11264, "prompt_tokens": 4081}
+{"type": "tool_done", "turn": 8, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 375}
+{"type": "llm_done", "turn": 9, "model": "qwen3-coder:30b", "duration_ms": 4214, "prompt_tokens": 2032}
+{"type": "tool_done", "turn": 9, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4362}
+{"type": "llm_done", "turn": 10, "model": "qwen3-coder:30b", "duration_ms": 14838, "prompt_tokens": 4087}
+{"type": "llm_done", "turn": 11, "model": "qwen3-coder:30b", "duration_ms": 6219, "prompt_tokens": 1991}
+{"type": "tool_done", "turn": 11, "tool": "read_file", "ok": false, "args_preview": "{'path': 'task0271_test.gd'}", "result_chars": 41}
+{"type": "llm_done", "turn": 12, "model": "qwen3-coder:30b", "duration_ms": 4164, "prompt_tokens": 2082}
+{"type": "tool_done", "turn": 12, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 375}
+{"type": "llm_done", "turn": 13, "model": "qwen3-coder:30b", "duration_ms": 3888, "prompt_tokens": 2241}
+{"type": "tool_done", "turn": 13, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4362}
+{"type": "llm_done", "turn": 14, "model": "qwen3-coder:30b", "duration_ms": 85742, "prompt_tokens": 4087}
+{"type": "llm_done", "turn": 15, "model": "qwen3-coder:30b", "duration_ms": 57200, "prompt_tokens": 3714}
+{"type": "llm_done", "turn": 16, "model": "qwen3-coder:30b", "duration_ms": 55844, "prompt_tokens": 3109}
+{"type": "llm_done", "turn": 17, "model": "qwen3-coder:30b", "duration_ms": 57135, "prompt_tokens": 3108}
+{"type": "llm_done", "turn": 18, "model": "qwen3-coder:30b", "duration_ms": 11049, "prompt_tokens": 3125}

@@ -1,0 +1,16 @@
+{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 64018, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 7641, "prompt_tokens": 1890}
+{"type": "tool_done", "turn": 2, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 328}
+{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 7114, "prompt_tokens": 2039}
+{"type": "tool_done", "turn": 3, "tool": "read_file", "ok": true, "args_preview": "{'path': 'tests/task0275_test.gd'}", "result_chars": 3395}
+{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 7879, "prompt_tokens": 3320}
+{"type": "tool_done", "turn": 4, "tool": "search_files", "ok": true, "args_preview": "{'pattern': 'task0275'}", "result_chars": 46}
+{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 3755, "prompt_tokens": 3420}
+{"type": "tool_done", "turn": 5, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests/'}", "result_chars": 4362}
+{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 29677, "prompt_tokens": 4074}
+{"type": "llm_done", "turn": 7, "model": "qwen3-coder:30b", "duration_ms": 8878, "prompt_tokens": 2395}
+{"type": "tool_done", "turn": 7, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 328}
+{"type": "llm_done", "turn": 8, "model": "qwen3-coder:30b", "duration_ms": 4154, "prompt_tokens": 2544}
+{"type": "tool_done", "turn": 8, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 328}
+{"type": "llm_done", "turn": 9, "model": "qwen3-coder:30b", "duration_ms": 3628, "prompt_tokens": 2684}
+{"type": "tool_done", "turn": 9, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 328}

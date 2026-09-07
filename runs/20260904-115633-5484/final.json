@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 2,
+  "tool_events": 1,
+  "elapsed_seconds": 56.9,
+  "usage": {
+    "prompt_tokens": 5029,
+    "completion_tokens": 1277,
+    "total_tokens": 6306
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "작업이 완료되지 않았습니다. 현재 구현 상태에서는 테스트가 실패하고, 필요한 파일 변경도 이루어지지 않았습니다. Food/Potion 역할 분리를 명확히 하기 위한 코드 수정 및 자동 소비 로직 구현이 필요합니다. 향후 추가 작업을 위해 `task0275_test.gd` 파일 생성 및 구현 로직 수정이 필요한 상태입니다."
+}

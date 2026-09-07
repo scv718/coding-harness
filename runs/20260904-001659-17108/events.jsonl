@@ -1,0 +1,3 @@
+{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 7285, "prompt_tokens": 1791}
+{"type": "tool_done", "turn": 1, "tool": "write_file", "ok": true, "args_preview": "{'path': 'scripts/probe_write_test.gd', 'content': 'extends Node'}", "result_chars": 46}
+{"type": "tool_done", "turn": 1, "tool": "task_complete", "ok": true, "args_preview": "{'summary': \"Created a new file named probe_write_test.gd in the scripts/ directory with the content 'extends Node'. The file was created successfully using the", "result_chars": 26}

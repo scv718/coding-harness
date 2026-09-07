@@ -1,0 +1,32 @@
+{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 17714, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 4676, "prompt_tokens": 2139}
+{"type": "tool_done", "turn": 2, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 333}
+{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 3520, "prompt_tokens": 2296}
+{"type": "tool_done", "turn": 3, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4362}
+{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 7575, "prompt_tokens": 4077}
+{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 12578, "prompt_tokens": 4002}
+{"type": "tool_done", "turn": 5, "tool": "read_file", "ok": true, "args_preview": "{'path': 'tests/task0124_test.gd'}", "result_chars": 15934}
+{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 22322, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 7, "model": "qwen3-coder:30b", "duration_ms": 65868, "prompt_tokens": 2245}
+{"type": "tool_done", "turn": 7, "tool": "write_file", "ok": true, "args_preview": "{'path': 'settlement_verification.gd', 'content': 'extends Node\\n\\n# Settlement verification system for procedural generation testing\\n\\nvar _layout = null\\nvar", "result_chars": 47}
+{"type": "llm_done", "turn": 8, "model": "qwen3-coder:30b", "duration_ms": 4800, "prompt_tokens": 3973}
+{"type": "tool_done", "turn": 8, "tool": "run_command", "ok": true, "args_preview": "{'command': 'dir'}", "result_chars": 1782}
+{"type": "llm_done", "turn": 9, "model": "qwen3-coder:30b", "duration_ms": 7458, "prompt_tokens": 2763}
+{"type": "tool_done", "turn": 9, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4362}
+{"type": "llm_done", "turn": 10, "model": "qwen3-coder:30b", "duration_ms": 8800, "prompt_tokens": 4027}
+{"type": "tool_done", "turn": 10, "tool": "search_files", "ok": true, "args_preview": "{'pattern': 'settlement_verification'}", "result_chars": 61}
+{"type": "llm_done", "turn": 11, "model": "qwen3-coder:30b", "duration_ms": 8373, "prompt_tokens": 4022}
+{"type": "tool_done", "turn": 11, "tool": "search_files", "ok": true, "args_preview": "{'pattern': '.*settle.*test'}", "result_chars": 52}
+{"type": "llm_done", "turn": 12, "model": "qwen3-coder:30b", "duration_ms": 3907, "prompt_tokens": 4092}
+{"type": "tool_done", "turn": 12, "tool": "search_files", "ok": true, "args_preview": "{'pattern': '.*verif.*test'}", "result_chars": 96}
+{"type": "llm_done", "turn": 13, "model": "qwen3-coder:30b", "duration_ms": 5188, "prompt_tokens": 1961}
+{"type": "tool_done", "turn": 13, "tool": "read_file", "ok": true, "args_preview": "{'path': 'settlement_verification.gd'}", "result_chars": 7983}
+{"type": "llm_done", "turn": 14, "model": "qwen3-coder:30b", "duration_ms": 46429, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 15, "model": "qwen3-coder:30b", "duration_ms": 5508, "prompt_tokens": 2703}
+{"type": "tool_done", "turn": 15, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 360}
+{"type": "llm_done", "turn": 16, "model": "qwen3-coder:30b", "duration_ms": 4523, "prompt_tokens": 2836}
+{"type": "tool_done", "turn": 16, "tool": "read_file", "ok": false, "args_preview": "{}", "result_chars": 133}
+{"type": "llm_done", "turn": 17, "model": "qwen3-coder:30b", "duration_ms": 4291, "prompt_tokens": 2888}
+{"type": "tool_done", "turn": 17, "tool": "read_file", "ok": false, "args_preview": "{}", "result_chars": 133}
+{"type": "llm_done", "turn": 18, "model": "qwen3-coder:30b", "duration_ms": 4437, "prompt_tokens": 2940}
+{"type": "tool_done", "turn": 18, "tool": "read_file", "ok": false, "args_preview": "{}", "result_chars": 133}

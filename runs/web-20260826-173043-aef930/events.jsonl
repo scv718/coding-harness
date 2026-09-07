@@ -1,0 +1,4 @@
+{"type": "llm_done", "turn": 1, "model": "stealth/ox-alpha", "duration_ms": 5865, "prompt_tokens": 1435}
+{"type": "tool_done", "turn": 1, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 23}
+{"type": "llm_done", "turn": 2, "model": "stealth/ox-alpha", "duration_ms": 4975, "prompt_tokens": 1459}
+{"type": "tool_done", "turn": 2, "tool": "read_file", "ok": true, "args_preview": "{'path': 'app.py'}", "result_chars": 146}

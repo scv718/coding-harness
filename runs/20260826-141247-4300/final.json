@@ -1,0 +1,17 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 4,
+  "tool_events": 5,
+  "elapsed_seconds": 22.6,
+  "usage": {
+    "prompt_tokens": 6734,
+    "completion_tokens": 131,
+    "total_tokens": 6865
+  },
+  "verdict": null,
+  "finish_notes": [
+    "committed 119b7cc on agent/demo2"
+  ],
+  "final_text": "Fixed `add` in app.py (changed `a - b` to `a + b`). Verified: `python -m unittest test_app -v` passes both tests. test_app.py untouched."
+}

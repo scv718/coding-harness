@@ -1,0 +1,553 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>Coding Harness · Sessions</title>
+<style>
+:root{--bg:#0f1319;--panel:#171d26;--card:#1e2631;--line:#2b3543;--fg:#d9e0ea;
+      --dim:#8a97a8;--ok:#5dd39e;--run:#f5c451;--bad:#ef6b6b;--acc:#6ea8fe;
+      --user:#264a72;--agent:#20362b;--tool:#2b2540}
+*{box-sizing:border-box}html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:14px/1.5 "Segoe UI",sans-serif;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;align-items:center;gap:12px;padding:10px 16px;
+  background:var(--panel);border-bottom:1px solid var(--line)}
+header h1{font-size:15px;margin:0 auto 0 0}
+button{background:var(--acc);border:0;color:#0d1117;padding:6px 14px;
+  border-radius:6px;cursor:pointer;font-weight:600;font-size:13px}
+button.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
+button.danger{background:var(--bad);color:#fff}
+button.small{padding:4px 10px;font-size:12px}
+button:disabled{opacity:.45;cursor:default}
+#layout{flex:1;display:flex;min-height:0}
+/* ---------- sidebar ---------- */
+#sidebar{width:280px;background:var(--panel);border-right:1px solid var(--line);
+  display:flex;flex-direction:column;padding:10px;gap:6px;overflow-y:auto}
+#sidebar .brand{font-size:12px;color:var(--dim);text-transform:uppercase;
+  letter-spacing:.08em;margin:6px 0 2px}
+.sess{padding:8px 10px;border-radius:8px;cursor:pointer;border:1px solid transparent}
+.sess:hover{background:var(--card)}
+.sess.active{background:var(--card);border-color:var(--acc)}
+.sess .t{font-weight:600;font-size:13px;display:flex;align-items:center;gap:7px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--dim)}
+.dot.RUNNING{background:var(--run);animation:pulse 1.2s infinite}
+.dot.DONE{background:var(--ok)}.dot.FAILED,.dot.TIMEOUT,.dot.MAX_TURNS,
+.dot.INTERRUPTED,.dot.CHANGES_REQUIRED{background:var(--bad)}
+@keyframes pulse{50%{opacity:.35}}
+.sess .sub{font-size:11px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;
+  white-space:nowrap;margin-top:2px}
+.empty{color:var(--dim);font-size:12px;padding:8px}
+/* ---------- main ---------- */
+#main{flex:1;display:flex;flex-direction:column;min-width:0}
+.pad{padding:16px;overflow-y:auto;flex:1}
+.statcards{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+.sc{background:var(--card);border:1px solid var(--line);border-radius:10px;
+  padding:12px 18px;min-width:130px}
+.sc .n{font-size:24px;font-weight:700}.sc .l{font-size:12px;color:var(--dim)}
+.bar{background:#10151c;border-radius:6px;height:10px;overflow:hidden;
+  border:1px solid var(--line)}
+.bar>div{height:100%;background:var(--acc)}
+.mu-row{margin:8px 0;font-size:13px}
+.shead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  background:var(--panel);border-bottom:1px solid var(--line);padding:10px 16px}
+.shead .title{font-weight:700;font-size:15px;margin-right:auto;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:40%}
+.pill{font-size:11px;font-weight:700;padding:2px 9px;border-radius:999px}
+.pill.RUNNING{background:#3a3320;color:var(--run)}
+.pill.DONE{background:#1d3328;color:var(--ok)}
+.pill.FAILED,.pill.TIMEOUT,.pill.MAX_TURNS,.pill.INTERRUPTED,
+.pill.CHANGES_REQUIRED{background:#3a2323;color:var(--bad)}
+.meta{font-size:12px;color:var(--dim)}
+.tabs{display:flex;gap:2px;background:var(--panel);
+  border-bottom:1px solid var(--line);padding:0 12px}
+.tab{padding:9px 16px;cursor:pointer;color:var(--dim);font-size:13px;
+  border-bottom:2px solid transparent}
+.tab.on{color:var(--fg);border-color:var(--acc)}
+#content{flex:1;overflow-y:auto;padding:14px 18px;display:flex;
+  flex-direction:column;gap:10px}
+.blk{border-radius:10px;padding:10px 12px;max-width:900px;white-space:pre-wrap;
+  word-break:break-word;font-size:13px}
+.blk .who{font-size:10px;font-weight:800;letter-spacing:.1em;color:var(--dim);
+  display:block;margin-bottom:4px}
+.blk.user{background:var(--user);margin-left:auto;border:1px solid #35597e}
+.blk.instr{background:#33261a;border:1px solid #6e4a22;margin-left:auto}
+.blk.agent{background:var(--agent);border:1px solid #2f5240}
+.blk.tool{background:var(--tool);border:1px solid #46386b;font-family:Consolas,monospace}
+.blk.toolres{background:#181c23;border:1px solid var(--line);color:var(--dim);
+  font-family:Consolas,monospace;font-size:12px}
+.blk.sysmsg{background:#22262e;border:1px dashed var(--line);color:var(--dim)}
+.promptbar{display:flex;gap:8px;padding:10px 16px;background:var(--panel);
+  border-top:1px solid var(--line)}
+.promptbar textarea{flex:1;background:#12161d;color:var(--fg);
+  border:1px solid var(--line);border-radius:8px;padding:9px;font:inherit;
+  height:44px;resize:none}
+pre.panel{background:#0c0f14;border:1px solid var(--line);border-radius:8px;
+  padding:10px;font-size:12px;white-space:pre-wrap;word-break:break-all;
+  max-height:60vh;overflow:auto;margin:0}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;
+  align-items:flex-start;justify-content:center;padding:36px;z-index:20}
+.form{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+  padding:20px;width:600px;max-height:88vh;overflow:auto;display:flex;
+  flex-direction:column;gap:11px}
+.form label{font-size:12px;color:var(--dim);display:block;margin-bottom:3px}
+.form input[type=text],.form textarea,.form select{
+  width:100%;background:#12161d;color:var(--fg);border:1px solid var(--line);
+  border-radius:6px;padding:7px;font:inherit}
+.form textarea{height:84px;resize:vertical}
+.row{display:flex;gap:10px}.row>*{flex:1}
+.chk{display:flex;gap:14px;flex-wrap:wrap}
+.chk label{display:flex;gap:5px;align-items:center;color:var(--fg);
+  font-size:13px;margin:0}
+.radios{display:flex;gap:12px;flex-wrap:wrap;font-size:13px}
+.radios label{display:flex;gap:5px;align-items:center;font-size:13px}
+.err{color:var(--bad);font-size:13px;min-height:16px}
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1>⚙ Coding Harness <span style="color:var(--dim);font-weight:400">· Sessions</span></h1>
+  <span id="conn" style="font-size:12px;color:var(--dim)"></span>
+  <button onclick="openForm()">+ New Session</button>
+</header>
+<div id="layout">
+  <div id="sidebar">
+    <button onclick="selectId('__home__')">⌂ Home</button>
+    <div id="sessList" style="display:flex;flex-direction:column;gap:4px"></div>
+  </div>
+  <div id="main"><div class="pad" id="homePane"></div></div>
+</div>
+
+<div id="formWrap" class="modal hidden">
+ <div class="form">
+  <h2 style="margin:0;font-size:15px">New Session</h2>
+  <div><label>Title (optional)</label><input type="text" id="f_title"></div>
+  <div><label>Project (workdir under allowed roots)</label>
+    <input type="text" id="f_workdir"></div>
+  <div id="taskBlock"><label>Task / initial prompt</label>
+    <textarea id="f_task"></textarea></div>
+  <div class="row">
+    <div><label>Mode</label>
+      <select id="f_mode" onchange="modeChanged()">
+        <option value="single">Coding (single)</option>
+        <option value="pipeline">Pipeline</option>
+        <option value="chat">Chat</option>
+      </select></div>
+    <div id="agentBlock"><label>Agent spec</label>
+      <select id="f_agent">
+        <option value="coding">coding</option>
+        <option value="planner">planner</option>
+        <option value="reviewer">reviewer</option>
+        <option value="implementer">implementer</option>
+        <option value="chat">chat</option>
+      </select></div>
+    <div><label>Variant</label>
+      <select id="f_variant"><option value="">default</option>
+        <option>low</option><option>high</option><option>max</option></select></div>
+  </div>
+  <div class="row">
+    <div><label>Primary model</label>
+      <input type="text" id="f_model" value="stealth/ox-alpha"></div>
+    <div><label>Fallback models (comma)</label>
+      <input type="text" id="f_fallbacks"></div>
+  </div>
+  <div id="pipelineBlock" class="hidden">
+    <label>Role models (optional)</label>
+    <div class="row">
+      <input type="text" id="f_planner" placeholder="planner">
+      <input type="text" id="f_implementer" placeholder="implementer">
+      <input type="text" id="f_reviewer" placeholder="reviewer">
+    </div>
+  </div>
+  <div class="row chk">
+    <label><input type="checkbox" id="f_worktree_on" onchange="wtChanged()"> Worktree isolation</label>
+    <label>Name <input type="text" id="f_worktree" size="10" disabled></label>
+  </div>
+  <div class="row chk">
+    <label><input type="checkbox" id="f_commit"> Auto commit</label>
+    <label><input type="checkbox" id="f_merge"> Merge after success</label>
+    <label><input type="checkbox" id="f_gate" checked> Test gate</label>
+  </div>
+  <div class="radios"><span style="color:var(--dim)">Policy</span>
+    <label><input type="radio" name="pol" value="deny" checked> Deny</label>
+    <label><input type="radio" name="pol" value="interactive"> Interactive</label>
+    <label><input type="radio" name="pol" value="yolo"> Yolo</label>
+  </div>
+  <div class="err" id="formErr"></div>
+  <div class="row">
+    <button class="ghost" onclick="closeForm()">Cancel</button>
+    <button onclick="startAgent()">Start Session</button>
+  </div>
+ </div>
+</div>
+<script>
+const TOKEN="__TOKEN__";
+const H={"X-Harness-Token":TOKEN,"Content-Type":"application/json"};
+let STATE={runs:[],jobs:{}};
+let SEL="__home__";
+let TAB="conversation";
+let openConsoles={};        // rid -> {since,timer}
+const transcriptCache={};   // rid -> messages array
+
+function esc(s){return String(s??"").replace(/[&<>"']/g,
+  c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function v(id){return document.getElementById(id).value.trim();}
+function radio(n){const el=document.querySelector('input[name="'+n+'"]:checked');
+  return el?el.value:null;}
+async function api(path,opts){const r=await fetch(path,Object.assign({headers:H},opts||{}));
+  const j=await r.json().catch(()=>({error:"bad json"}));
+  if(!r.ok)throw new Error(j.error||("HTTP "+r.status));return j;}
+
+/* ---------------- state / polling ---------------- */
+async function refresh(){
+  try{
+    STATE=await api("/api/state");
+    document.getElementById("conn").textContent=
+      "connected · "+STATE.runs.length+" runs";
+    renderSidebar();renderMain();
+  }catch(e){
+    document.getElementById("conn").textContent="offline: "+e.message;
+  }
+}
+function runById(rid){return (STATE.runs||[]).find(r=>r.run_id===rid)||null;}
+function isAlive(r){const j=(STATE.jobs||{})[r.run_id];return !!(j&&j.alive);}
+function titleOf(r){return r.title||(r.final_text?r.final_text.slice(0,60):r.run_id);}
+
+/* ---------------- sidebar ---------------- */
+function renderSidebar(){
+  const box=document.getElementById("sessList");box.innerHTML="";
+  const groups=[["RUNNING",r=>isAlive(r)],
+                ["CHAT",r=>r.type==="chat"&&!isAlive(r)],
+                ["DONE",r=>r.status==="DONE"],
+                ["FAILED / STOPPED",r=>!isAlive(r)&&r.status&&
+                  r.status!=="DONE"&&r.type!=="chat"]];
+  for(const g of groups){
+    const items=(STATE.runs||[]).filter(g[1]);
+    if(!items.length)continue;
+    const h=document.createElement("div");h.className="brand";h.textContent=g[0];
+    box.appendChild(h);
+    for(const r of items){
+      const el=document.createElement("div");
+      el.className="sess"+((SEL===r.run_id)?" active":"");
+      el.innerHTML='<div class="t"><span class="dot '+esc(r.status)+'"></span>'+
+        esc(titleOf(r))+'</div>'+
+        '<div class="sub">'+esc(r.agent||"-")+" · "+esc(r.model||"-")+
+        ' · <span class="pill '+esc(r.status)+'">'+esc(r.status)+"</span></div>";
+      el.onclick=()=>selectId(r.run_id);
+      box.appendChild(el);
+    }
+  }
+  if(!box.children.length)
+    box.innerHTML='<div class="empty">No sessions yet.<br>Press "+ New Session".</div>';
+}
+function selectId(rid){
+  SEL=rid;renderSidebar();renderMain();
+}
+
+/* ---------------- home ---------------- */
+function renderHome(){
+  const pane=document.getElementById("homePane");
+  pane.innerHTML="<h2 style='margin:2px 0 12px'>Home</h2>";
+  const runs=STATE.runs||[];
+  let active=0,done=0,failed=0;
+  const perModel={};
+  for(const r of runs){
+    if(isAlive(r))active++;
+    else if(r.status==="DONE")done++;
+    else if(r.status&&r.type!=="chat")failed++;
+    const t=((r.tokens||{}).total_tokens)||0,m=r.model||"?";
+    perModel[m]=(perModel[m]||0)+t;
+  }
+  const cards=[["Active Sessions",active,"var(--run)"],
+               ["Completed",done,"var(--ok)"],
+               ["Failed / Stopped",failed,"var(--bad)"],
+               ["Total",runs.length,""]];
+  const cw=document.createElement("div");cw.className="statcards";
+  for(const[n,c,col]of cards){
+    cw.innerHTML+='<div class="sc"><div class="n" style="'+
+      (col?"color:"+col:"")+'">'+c+'</div><div class="l">'+n+"</div></div>";}
+  pane.appendChild(cw);
+
+  const totalTok=Object.values(perModel).reduce((a,b)=>a+b,0)||1;
+  const mu=document.createElement("div");
+  mu.innerHTML="<h2>Model usage (tokens)</h2>";
+  for(const[m,t]of Object.entries(perModel).sort((a,b)=>b[1]-a[1])){
+    const pct=Math.round(t*100/totalTok);
+    mu.innerHTML+='<div class="mu-row"><div>'+esc(m)+" — "+pct+"% ("+
+      t.toLocaleString()+" tok)</div><div class='bar'><div style='width:"+pct+
+      "%'></div></div></div>";
+  }
+  pane.appendChild(mu);
+  const recent=document.createElement("div");
+  recent.innerHTML="<h2 style='margin-top:18px'>Recent sessions</h2>"+
+    "<table><thead><tr><th>Title</th><th>Status</th><th>Agent</th>"+
+    "<th>Tokens</th></tr></thead><tbody>"+
+    runs.slice(0,10).map(r=>"<tr><td>"+esc(titleOf(r))+"</td><td>"+
+      statusPill(r.status)+"</td><td>"+esc(r.agent||"")+"</td><td>"+
+      esc(((r.tokens||{}).total_tokens)||"-")+"</td></tr>").join("")+
+    "</tbody></table>";
+  pane.appendChild(recent);
+}
+function statusPill(st){return '<span class="pill '+esc(st)+'">'+esc(st)+"</span>";}
+
+/* ---------------- main dispatcher ---------------- */
+function renderMain(){
+  const mainEl=document.getElementById("main");
+  if(SEL==="__home__"){mainEl.innerHTML='<div class="pad" id="homePane"></div>';
+    return renderHome();}
+  const r=runById(SEL);
+  if(!r){mainEl.innerHTML='<div class="pad empty">Session not found.</div>';return;}
+  renderSessionShell(r);
+  renderHeader(r);
+  renderTab();
+}
+
+/* ---------------- session view ---------------- */
+let curShell=null;
+function renderSessionShell(r){
+  if(curShell&&curShell.rid===r.run_id){curShell.r=r;return;}
+  const mainEl=document.getElementById("main");
+  mainEl.innerHTML=
+    '<div class="shead" id="shead"></div>'+
+    '<div class="tabs" id="tabs">'+
+      '<div class="tab" data-tab="conversation" onclick="setTab(\'conversation\')">Conversation</div>'+
+      '<div class="tab" data-tab="diff" onclick="setTab(\'diff\')">Diff</div>'+
+      '<div class="tab" data-tab="tests" onclick="setTab(\'tests\')">Tests</div>'+
+      '<div class="tab" data-tab="events" onclick="setTab(\'events\')">Events</div>'+
+    '</div>'+
+    '<div id="content"></div>'+
+    '<div class="promptbar" id="promptbar"></div>';
+  curShell={rid:r.run_id,r:r};
+  TAB="conversation";
+}
+function setTab(t){TAB=t;
+  document.querySelectorAll(".tab").forEach(el=>
+    el.classList.toggle("on",el.dataset.tab===t));
+  renderTab();}
+function fmtElapsed(r){
+  if(r.duration!==undefined&&r.duration!==null&&!isAlive(r))return r.duration+"s";
+  if(!r.started_at)return "-";
+  const s=Math.max(0,(Date.now()-new Date(r.started_at).getTime())/1000);
+  return Math.round(s)+"s";}
+function renderHeader(r){
+  const job=(STATE.jobs||{})[r.run_id];
+  const alive=job&&job.alive;
+  const el=document.getElementById("shead");
+  el.innerHTML=
+    '<span class="title">'+esc(titleOf(r))+'</span>'+statusPill(r.status)+
+    '<span class="meta">agent '+esc(r.agent||"-")+'</span>'+
+    '<span class="meta">'+esc(r.model||"-")+'</span>'+
+    '<span class="meta">tok '+esc(((r.tokens||{}).total_tokens)||"-")+'</span>'+
+    '<span class="meta">'+esc(fmtElapsed(r))+'</span>'+
+    '<button class="ghost small" onclick="copyFinal(this)">Copy result</button>'+
+    (alive?'<button class="danger small" onclick="stopRun(\''+r.run_id+'\')">Stop</button>'
+          :'');
+  let bar=document.getElementById("ctlbar");
+  if(!bar){bar=document.createElement("div");bar.id="ctlbar";
+    bar.className="promptbar";bar.style.borderTop="0";
+    document.getElementById("shead").after(bar);}
+  const cp=(r.artifacts||[]).includes("checkpoint.json");
+  bar.innerHTML=(!alive&&cp?'<button onclick="resumeRun(\''+r.run_id+
+      '\',this)">Resume from checkpoint</button>':
+    (!alive?'<button onclick="retryRun(\''+r.run_id+
+      '\',this)">Retry (fresh run)</button>':""))+
+    '<span class="meta" id="queueHint"></span>';
+  if(alive)renderPrompt(true);
+  else{const pb=document.getElementById("promptbar");
+       pb.innerHTML='<span class="meta" style="align-self:center">Session is not '+
+         'running. Resume to send further instructions.</span>';}
+}
+function renderPrompt(enabled){
+  const pb=document.getElementById("promptbar");
+  pb.innerHTML='<textarea id="msgInput" placeholder="'+
+    (enabled?"Send an additional instruction to the running agent…":"")+
+    '"></textarea><button onclick="sendMessage()">Send ▸</button>';
+  const ta=document.getElementById("msgInput");
+  if(enabled)ta.focus();
+  ta.addEventListener("keydown",e=>{
+    if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();sendMessage();}});
+}
+async function sendMessage(){
+  const ta=document.getElementById("msgInput");
+  const text=(ta.value||"").trim();if(!text)return;
+  try{
+    await api("/api/sessions/"+SEL+"/message",{method:"POST",
+      body:JSON.stringify({text})});
+    ta.value="";
+    const hint=document.getElementById("queueHint");
+    if(hint)hint.textContent="queued → consumed at next turn boundary";
+    setTimeout(()=>{const h=document.getElementById("queueHint");
+      if(h)h.textContent="";},6000);
+  }catch(e){alert("send failed: "+e.message);}
+}
+
+/* ---------------- conversation ---------------- */
+async function pollTranscript(){
+  if(SEL==="__home__"||TAB!=="conversation")return;
+  const box=document.getElementById("content");if(!box)return;
+  try{
+    const j=await api("/api/sessions/"+SEL+"/transcript");
+    transcriptCache[SEL]=(j&&j.messages)||[];
+    renderConversation(box);
+  }catch(e){}
+}
+function renderConversation(box){
+  const msgs=transcriptCache[SEL]||[];
+  box.innerHTML="";
+  for(const m of msgs){
+    if(m.role==="system")continue;
+    if(m.role==="user"){
+      const instr=(m.content||"").startsWith("[USER INSTRUCTION]");
+      addBlock(box,instr?"instr":"user",instr?"INSTRUCTION":"USER",
+               (m.content||"").replace(/^\[USER INSTRUCTION\] /,""));}
+    else if(m.role==="assistant"){
+      for(const tc of(m.tool_calls||[])){
+        const fn=tc.function||{};
+        addBlock(box,"tool","TOOL · "+(fn.name||"?"),
+                 (fn.arguments||"").slice(0,400));}
+      if((m.content||"").trim())
+        addBlock(box,"agent","AGENT",m.content);}
+    else if(m.role==="tool"){
+      addBlock(box,"toolres","RESULT · "+(m.name||""),(m.content||"").slice(0,500));}
+  }
+  if(!msgs.length)box.innerHTML='<div class="empty">waiting for activity…</div>';
+  box.scrollTop=box.scrollHeight;
+}
+function addBlock(box,cls,who,text){
+  const d=document.createElement("div");d.className="blk "+cls;
+  d.innerHTML='<span class="who">'+esc(who)+"</span>"+esc(text);
+  box.appendChild(d);}
+
+/* ---------------- tabs: diff / tests / events ---------------- */
+async function loadDiff(){
+  const box=document.getElementById("content");
+  box.innerHTML="<div class='empty'>loading diff…</div>";
+  try{
+    const j=await api("/api/sessions/"+SEL+"/diff");
+    box.innerHTML="<h2>git diff --stat</h2><pre class='panel'>"+
+      esc(j.stat||"(no changes)")+"</pre>"+
+      "<h2 style='margin-top:14px'>git diff</h2><pre class='panel'>"+
+      esc(j.diff||"(empty)")+"</pre>";
+  }catch(e){box.innerHTML="<div class='empty'>"+esc(e.message)+"</div>";}
+}
+async function loadTests(){
+  const box=document.getElementById("content");
+  box.innerHTML="<div class='empty'>loading…</div>";
+  try{
+    const j=await api("/api/sessions/"+SEL+"/tests");
+    const out=j.last_test_output||"(no test output captured)";
+    const pass=!out.split("\n")[0].includes("exit_code:")||
+      out.startsWith("exit_code: 0");
+    box.innerHTML="<h2>Last verification output "+
+      (out.startsWith("exit_code: 0")
+        ?"<span class='pill DONE'>PASS</span>"
+        :"<span class='pill FAILED'>"+esc(out.split("\n")[0]||"FAIL")+
+         "</span>")+"</h2><pre class='panel'>"+esc(out)+"</pre>"+
+      "<h2 style='margin-top:14px'>Changed files</h2><pre class='panel'>"+
+      esc((j.changed_files||[]).join("\n")||"(none)")+"</pre>";
+  }catch(e){box.innerHTML="<div class='empty'>"+esc(e.message)+"</div>";}
+}
+function lineToText(ev){
+  if(ev.type==="llm_done")return "turn "+ev.turn+": <- "+ev.model+" ("+ev.duration_ms+"ms)";
+  if(ev.type==="tool_done")return "turn "+ev.turn+": "+ev.tool+"("+esc(ev.args_preview||"")+") -> "+(ev.ok?"ok":"ERROR");
+  if(ev.type==="assistant_message")return "turn "+ev.turn+": AGENT: "+(ev.text||"").slice(0,200);
+  if(ev.type==="compaction")return "[compact] summarized "+ev.summarized+", kept "+ev.kept;
+  if(ev.type==="user_instruction")return "[inbox] user instruction: "+(ev.preview||"");
+  return "["+(ev.type||"?")+"]";}
+let evSince=0;
+async function pollEvents(){
+  if(SEL==="__home__"||TAB!=="events")return;
+  const box=document.getElementById("content");if(!box)return;
+  try{
+    const j=await api("/api/sessions/"+SEL+"/events?since="+evSince);
+    evSince=j.total;
+    for(const ln of j.lines){
+      const d=document.createElement("div");d.className="blk toolres";
+      d.innerHTML='<span class="who">event</span>'+esc(lineToText(ln));
+      box.appendChild(d);}
+    if(j.lines.length)box.scrollTop=box.scrollHeight;
+  }catch(e){}
+}
+function renderTab(){
+  evSince=0;
+  document.querySelectorAll(".tab").forEach(el=>
+    el.classList.toggle("on",el.dataset.tab===TAB));
+  const box=document.getElementById("content");
+  if(TAB==="conversation"){box.innerHTML="";transcriptCache[SEL]=null;pollTranscript();}
+  else if(TAB==="diff")loadDiff();
+  else if(TAB==="tests")loadTests();
+  else if(TAB==="events"){box.innerHTML="<div class='empty'>listening…</div>";pollEvents();}
+}
+
+/* ---------------- actions ---------------- */
+async function stopRun(rid){
+  if(!confirm("Stop session?\n(graceful first - checkpoint is saved)"))return;
+  await api("/api/jobs/"+rid+"/stop",{method:"POST",body:"{}"});refresh();
+}
+async function resumeRun(rid,btn){
+  btn.disabled=true;
+  try{const j=await api("/api/runs/"+rid+"/resume",{method:"POST",body:"{}"});
+      selectId(j.run_id);}catch(e){alert(e.message);btn.disabled=false;}
+  refresh();
+}
+async function retryRun(rid,btn){
+  btn.disabled=true;
+  try{const j=await api("/api/runs/"+rid+"/retry",{method:"POST",body:"{}"});
+      selectId(j.run_id);}catch(e){alert(e.message);btn.disabled=false;}
+  refresh();
+}
+function copyFinal(btn){
+  const r=runById(SEL);if(!r)return;
+  navigator.clipboard.writeText(r.final_text||titleOf(r))
+    .then(()=>{btn.textContent="Copied!";
+      setTimeout(()=>btn.textContent="Copy result",1500);});
+}
+
+/* ---------------- new-session form ---------------- */
+function openForm(){document.getElementById("formWrap").classList.remove("hidden");}
+function closeForm(){document.getElementById("formWrap").classList.add("hidden");}
+function modeChanged(){
+  const m=document.getElementById("f_mode").value;
+  document.getElementById("taskBlock").classList.toggle("hidden",m==="chat");
+  document.getElementById("agentBlock").classList.toggle("hidden",m!=="single");
+  document.getElementById("pipelineBlock").classList.toggle("hidden",m!=="pipeline");
+  document.getElementById("f_worktree_on").disabled=(m==="chat");
+}
+function wtChanged(){
+  const on=document.getElementById("f_worktree_on").checked;
+  const inp=document.getElementById("f_worktree");inp.disabled=!on;
+  if(on&&!inp.value)inp.value="lane"+(Math.floor(Math.random()*90)+10);
+}
+async function startAgent(){
+  const err=document.getElementById("formErr");err.textContent="";
+  const mode=document.getElementById("f_mode").value;
+  const body={mode,title:v("f_title")||undefined,
+              workdir:v("f_workdir"),model:v("f_model"),
+              fallback_models:v("f_fallbacks").split(",").map(s=>s.trim()).filter(Boolean),
+              policy:radio("pol"),test_gate:document.getElementById("f_gate").checked,
+              variant:v("f_variant")||null};
+  if(mode==="single")body.agent=v("f_agent");
+  if(mode!=="chat")body.task=v("f_task");
+  if(mode==="pipeline"){for(const r of["planner","implementer","reviewer"])
+    if(v("f_"+r))body[r+"_model"]=v("f_"+r);}
+  if(document.getElementById("f_worktree_on").checked){
+    body.worktree=v("f_worktree");
+    if(document.getElementById("f_commit").checked)body.on_complete="commit";
+    if(document.getElementById("f_merge").checked)body.merge_after_success=true;}
+  try{
+    const j=await api("/api/sessions",{method:"POST",body:JSON.stringify(body)});
+    closeForm();selectId(j.run_id);refresh();
+  }catch(e){err.textContent=e.message;}
+}
+
+/* ---------------- boot ---------------- */
+modeChanged();wtChanged();refresh();
+setInterval(refresh,2000);
+setInterval(()=>{
+  const r=runById(SEL);
+  if(r&&(isAlive(r)))pollTranscript();
+},3000);
+</script>
+</body>
+</html>

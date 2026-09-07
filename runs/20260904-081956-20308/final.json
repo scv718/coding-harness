@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 7,
+  "tool_events": 6,
+  "elapsed_seconds": 74.0,
+  "usage": {
+    "prompt_tokens": 21675,
+    "completion_tokens": 1885,
+    "total_tokens": 23560
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "파일 `tests/task0275_test.gd`가 생성되었고, Godot 엔진을 사용하여 테스트를 실행하려 했지만, 시스템에 Godot이 설치되지 않아 테스트가 완료되지 않았습니다. 그러나 코드는 정상적으로 작성되었으며, 해당 테스트 파일은 다음과 같은 내용을 포함하고 있습니다:\n- Potion 자동 소비 조건 검증\n- Food 준비 훅 조건 불만족 시 무시 여부 확인\n- 결과 출력 시 `RESULT=PASS` 또는 `RESULT=FAIL`를 통해 테스트 통과/실패 상태 표시\n\n필요 시, Godot이 설치된 환경에서 `godot --headless --quit --test tests/task0275_test.gd` 명령어로 직접 실행할 수 있습니다."
+}

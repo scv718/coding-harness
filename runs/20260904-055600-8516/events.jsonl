@@ -1,0 +1,42 @@
+{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 9022, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 4339, "prompt_tokens": 1986}
+{"type": "tool_done", "turn": 2, "tool": "run_command", "ok": true, "args_preview": "{'command': 'mkdir -p tests'}", "result_chars": 113}
+{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 18504, "prompt_tokens": 2049}
+{"type": "tool_done", "turn": 3, "tool": "write_file", "ok": true, "args_preview": "{'path': 'tests/task0276_test.gd', 'content': 'extends SceneTree\\n\\nfunc _init():\\n\\t# Test for Dungeon Battle End Conditions (Death / Retreat / Party Wipe)\\n\\t", "result_chars": 45}
+{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 4816, "prompt_tokens": 2479}
+{"type": "tool_done", "turn": 4, "tool": "run_command", "ok": true, "args_preview": "{'command': 'godot --headless --project --path . --test tests/task0276_test.gd'}", "result_chars": 122}
+{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 3730, "prompt_tokens": 2564}
+{"type": "tool_done", "turn": 5, "tool": "run_command", "ok": true, "args_preview": "{'command': 'dir'}", "result_chars": 1554}
+{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 5062, "prompt_tokens": 3436}
+{"type": "tool_done", "turn": 6, "tool": "run_command", "ok": true, "args_preview": "{'command': 'ls -la tests/'}", "result_chars": 119}
+{"type": "llm_done", "turn": 7, "model": "qwen3-coder:30b", "duration_ms": 3633, "prompt_tokens": 3503}
+{"type": "tool_done", "turn": 7, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4362}
+{"type": "llm_done", "turn": 8, "model": "qwen3-coder:30b", "duration_ms": 7511, "prompt_tokens": 4033}
+{"type": "tool_done", "turn": 8, "tool": "list_files", "ok": true, "args_preview": "{'path': ''}", "result_chars": 295}
+{"type": "llm_done", "turn": 9, "model": "qwen3-coder:30b", "duration_ms": 7736, "prompt_tokens": 4089}
+{"type": "tool_done", "turn": 9, "tool": "read_file", "ok": true, "args_preview": "{'path': 'README.md'}", "result_chars": 55}
+{"type": "llm_done", "turn": 10, "model": "qwen3-coder:30b", "duration_ms": 3953, "prompt_tokens": 1934}
+{"type": "tool_done", "turn": 10, "tool": "list_files", "ok": true, "args_preview": "{'path': 'assets'}", "result_chars": 25}
+{"type": "llm_done", "turn": 11, "model": "qwen3-coder:30b", "duration_ms": 3686, "prompt_tokens": 1974}
+{"type": "tool_done", "turn": 11, "tool": "list_files", "ok": true, "args_preview": "{'path': 'assets/third_party'}", "result_chars": 28}
+{"type": "llm_done", "turn": 12, "model": "qwen3-coder:30b", "duration_ms": 3885, "prompt_tokens": 2019}
+{"type": "tool_done", "turn": 12, "tool": "list_files", "ok": true, "args_preview": "{'path': 'assets/third_party/ninja_adventure'}", "result_chars": 44}
+{"type": "llm_done", "turn": 13, "model": "qwen3-coder:30b", "duration_ms": 3898, "prompt_tokens": 2068}
+{"type": "tool_done", "turn": 13, "tool": "list_files", "ok": true, "args_preview": "{'path': 'assets/third_party/quaternius'}", "result_chars": 26}
+{"type": "llm_done", "turn": 14, "model": "qwen3-coder:30b", "duration_ms": 3970, "prompt_tokens": 2114}
+{"type": "tool_done", "turn": 14, "tool": "read_file", "ok": true, "args_preview": "{'path': 'assets/third_party/quaternius/README.md'}", "result_chars": 3738}
+{"type": "llm_done", "turn": 15, "model": "qwen3-coder:30b", "duration_ms": 6963, "prompt_tokens": 3819}
+{"type": "tool_done", "turn": 15, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tools'}", "result_chars": 714}
+{"type": "llm_done", "turn": 16, "model": "qwen3-coder:30b", "duration_ms": 4282, "prompt_tokens": 4069}
+{"type": "tool_done", "turn": 16, "tool": "read_file", "ok": true, "args_preview": "{'path': 'tools/download_quaternius_packs.ps1'}", "result_chars": 15934}
+{"type": "llm_done", "turn": 17, "model": "qwen3-coder:30b", "duration_ms": 30042, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 18, "model": "qwen3-coder:30b", "duration_ms": 5882, "prompt_tokens": 2401}
+{"type": "tool_done", "turn": 18, "tool": "search_files", "ok": true, "args_preview": "{'pattern': '.*\\\\.ps1$', 'path': '.'}", "result_chars": 47}
+{"type": "llm_done", "turn": 19, "model": "qwen3-coder:30b", "duration_ms": 137223, "prompt_tokens": 2466}
+{"type": "tool_done", "turn": 19, "tool": "write_file", "ok": true, "args_preview": "{'path': 'DownloadAndProcessAssetPacks.ps1', 'content': '# Download and process Quaternius asset packs for 3D graphics pipeline\\n# This script handles multiple ", "result_chars": 54}
+{"type": "llm_done", "turn": 20, "model": "qwen3-coder:30b", "duration_ms": 6855, "prompt_tokens": 1780}
+{"type": "tool_done", "turn": 20, "tool": "read_file", "ok": true, "args_preview": "{'path': 'DownloadAndProcessAssetPacks.ps1'}", "result_chars": 15934}
+{"type": "llm_done", "turn": 21, "model": "qwen3-coder:30b", "duration_ms": 43984, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 22, "model": "qwen3-coder:30b", "duration_ms": 70490, "prompt_tokens": 2734}
+{"type": "llm_done", "turn": 23, "model": "qwen3-coder:30b", "duration_ms": 76751, "prompt_tokens": 2770}
+{"type": "llm_done", "turn": 24, "model": "qwen3-coder:30b", "duration_ms": 86591, "prompt_tokens": 2806}

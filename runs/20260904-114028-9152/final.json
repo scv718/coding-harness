@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 13,
+  "tool_events": 9,
+  "elapsed_seconds": 189.9,
+  "usage": {
+    "prompt_tokens": 40118,
+    "completion_tokens": 3443,
+    "total_tokens": 43561
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "The provided Godot script was analyzed as a test case for worker assignment/unassignment in a lumberyard system. It includes logic for verifying worker state transitions, HUD updates, resource handling, and preventing duplicate assignments. No actual file changes were required or made since the task only asked for analysis."
+}

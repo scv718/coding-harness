@@ -1,0 +1,2 @@
+{"type": "llm_done", "turn": 14, "model": "qwen3-coder:30b", "duration_ms": 6177, "prompt_tokens": 3054}
+{"type": "tool_done", "turn": 14, "tool": "task_complete", "ok": true, "args_preview": "{'summary': 'The provided Godot script was analyzed as a test case for worker assignment/unassignment in a lumberyard system. It includes logic for verifying wo", "result_chars": 26}

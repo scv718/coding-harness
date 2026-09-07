@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 2,
+  "tool_events": 0,
+  "elapsed_seconds": 28.5,
+  "usage": {
+    "prompt_tokens": 1900,
+    "completion_tokens": 528,
+    "total_tokens": 2428
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "이스 2: Potion 자동 소비 조건이 true일 때는 소비되어야 함\n\ttotal += 1\n\tpassed += _check(_simulate_potion_auto_consume(true), \"Potion should be consumed when condition is true\")\n\t\n\t# 테스트 케이스 3: 무기의 힘 변경이 올바른지 확인\n\ttotal += 1\n\tvar weapon_power = 5\n\tvar expected_power = 8\n\tvar actual_power = _calculate_weapon_power(weapon_power, 3)\n\tpassed += _check(actual_power == expected_power, \"Weapon power calculation should be correct\")\n\t\n\t# 테스트 케이스 4: NPC의 레벨업 성공 확인\n\ttotal += 1\n\tvar npc_level = 5\n\tvar expected_level = 6\n\tvar actual_level = _level_up_npc(npc_level)\n\tpassed += _check(actual_level == expected_level, \"NPC should level up correctly\")\n\t\n\t# 테스트 케이스 5: 아이템 드롭 확률 확인 (가상의 상황)\n\ttotal += 1\n\tvar drop_chance = 0.7\n\tvar success = _simulate_item_drop(drop_chance)\n\tpassed += _check(success, \"Item drop should succeed with given chance\")\n\t\n\t# 테스트 케이스 6: 마법 주문 소비 확인\n\ttotal += 1\n\tvar spell_cost = 10\n\tvar initial_mana = 20\n\tvar updated_mana = _consume_spell_mana(initial_mana, spell_cost)\n\tpassed += _check(updated_mana == 10, \"Mana should be consumed correctly\")\n\t\n\tprint(\"Tests run: \" + str(total) + \", Passed: \" + str(passed))\n\t\n\tif passed == total:\n\t\tprint(\"All tests passed!\")\n\t\treturn true\n\telse:\n\t\tprint(\"Some tests failed.\")\n\t\treturn false\n\n# 헬퍼 함수들 (실제 구현은 다른 곳에 정의되어 있다고 가정)\nfunc _simulate_potion_auto_consume(condition):\n\tif condition:\n\t\t# Potion 소비 로직\n\t\treturn true\n\telse:\n\t\treturn false\n\nfunc _calculate_weapon_power(base_power, bonus):\n\treturn base_power + bonus\n\nfunc _level_up_npc(level):\n\treturn level + 1\n\nfunc _simulate_item_drop(chance):\n\treturn randf() < chance\n\nfunc _consume_spell_mana(mana, cost):\n\treturn mana - cost\n```"
+}

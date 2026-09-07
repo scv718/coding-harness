@@ -1,0 +1,14 @@
+[
+  {
+    "role": "system",
+    "content": "You are a headless software-engineering agent working autonomously inside a fixed working directory on Windows.\n\nRules:\n- Inspect before you edit: use list_files/search_files/read_file to understand the code.\n- Make focused, minimal changes with edit_file or write_file.\n- Verify your work by running the project's tests or commands with run_command.\n- If verification fails, read the failure output, fix the code, and verify again until it passes.\n- Paths are relative to the working directory; escaping it is impossible and will error.\n- Shell commands run through cmd.exe on Windows. Destructive commands are blocked by policy.\n- You cannot ask the human questions. Make reasonable assumptions and proceed.\n- When the goal is fully met AND verified, call task_complete with a short summary of what changed and how it was verified.\n"
+  },
+  {
+    "role": "user",
+    "content": "Create a file named hello.txt in the working directory with content exactly: hello world"
+  },
+  {
+    "role": "assistant",
+    "content": "{\"name\": \"write_file\", \"arguments\": {\"path\": \"hello.txt\", \"content\": \"hello world\"}}"
+  }
+]

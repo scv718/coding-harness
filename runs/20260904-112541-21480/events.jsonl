@@ -1,0 +1,2 @@
+{"type": "llm_done", "turn": 21, "model": "qwen3-coder:30b", "duration_ms": 5979, "prompt_tokens": 2448}
+{"type": "tool_done", "turn": 21, "tool": "task_complete", "ok": true, "args_preview": "{'summary': 'The user provided a Godot scene file (.tscn) containing multiple nodes including shops, decorative elements, and navigation data. No actual changes", "result_chars": 26}

@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 15,
+  "tool_events": 13,
+  "elapsed_seconds": 135.2,
+  "usage": {
+    "prompt_tokens": 44793,
+    "completion_tokens": 1573,
+    "total_tokens": 46366
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "I've reviewed the project structure and files but haven't made any modifications yet. The workspace shows a Godot game project with scenes and scripts organized for a 2D/3D game with features including character controllers, building placement systems, resource gathering mechanics (lumberyard, quarry), dungeon systems, UI components, and world generation. I'm ready to proceed with specific tasks as requested."
+}

@@ -1,0 +1,46 @@
+{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 67056, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 19498, "prompt_tokens": 1974}
+{"type": "tool_done", "turn": 2, "tool": "write_file", "ok": true, "args_preview": "{'path': 'tests/task0276_test.gd', 'content': 'extends Node\\n\\nconst Dungeon = preload(\"res://src/Dungeon.gd\")\\n\\nfunc _check():\\n\\t# Test 1: Death condition\\n\\", "result_chars": 44}
+{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 4647, "prompt_tokens": 2337}
+{"type": "tool_done", "turn": 3, "tool": "run_command", "ok": true, "args_preview": "{'command': 'godot --headless --quit --main-pack tests/task0276_test.gd'}", "result_chars": 122}
+{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 3722, "prompt_tokens": 2420}
+{"type": "tool_done", "turn": 4, "tool": "run_command", "ok": true, "args_preview": "{'command': 'dir'}", "result_chars": 1511}
+{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 4878, "prompt_tokens": 3265}
+{"type": "tool_done", "turn": 5, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4362}
+{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 7253, "prompt_tokens": 3966}
+{"type": "tool_done", "turn": 6, "tool": "list_files", "ok": true, "args_preview": "{'path': ''}", "result_chars": 291}
+{"type": "llm_done", "turn": 7, "model": "qwen3-coder:30b", "duration_ms": 3741, "prompt_tokens": 4087}
+{"type": "tool_done", "turn": 7, "tool": "read_file", "ok": true, "args_preview": "{'path': 'README.md'}", "result_chars": 55}
+{"type": "llm_done", "turn": 8, "model": "qwen3-coder:30b", "duration_ms": 7351, "prompt_tokens": 1932}
+{"type": "tool_done", "turn": 8, "tool": "read_file", "ok": true, "args_preview": "{'path': 'project.godot'}", "result_chars": 4895}
+{"type": "llm_done", "turn": 9, "model": "qwen3-coder:30b", "duration_ms": 7176, "prompt_tokens": 3641}
+{"type": "tool_done", "turn": 9, "tool": "list_files", "ok": true, "args_preview": "{'path': 'scripts'}", "result_chars": 3912}
+{"type": "llm_done", "turn": 10, "model": "qwen3-coder:30b", "duration_ms": 7762, "prompt_tokens": 3149}
+{"type": "tool_done", "turn": 10, "tool": "read_file", "ok": false, "args_preview": "{'path': 'world.gd'}", "result_chars": 33}
+{"type": "llm_done", "turn": 11, "model": "qwen3-coder:30b", "duration_ms": 3616, "prompt_tokens": 3242}
+{"type": "tool_done", "turn": 11, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 291}
+{"type": "llm_done", "turn": 12, "model": "qwen3-coder:30b", "duration_ms": 3946, "prompt_tokens": 3364}
+{"type": "tool_done", "turn": 12, "tool": "read_file", "ok": true, "args_preview": "{'path': 'README.md'}", "result_chars": 55}
+{"type": "llm_done", "turn": 13, "model": "qwen3-coder:30b", "duration_ms": 3877, "prompt_tokens": 3420}
+{"type": "tool_done", "turn": 13, "tool": "read_file", "ok": true, "args_preview": "{'path': 'project.godot'}", "result_chars": 4895}
+{"type": "llm_done", "turn": 14, "model": "qwen3-coder:30b", "duration_ms": 7438, "prompt_tokens": 3735}
+{"type": "tool_done", "turn": 14, "tool": "list_files", "ok": true, "args_preview": "{'path': 'scripts'}", "result_chars": 3912}
+{"type": "llm_done", "turn": 15, "model": "qwen3-coder:30b", "duration_ms": 6037, "prompt_tokens": 3149}
+{"type": "tool_done", "turn": 15, "tool": "list_files", "ok": true, "args_preview": "{'path': ''}", "result_chars": 291}
+{"type": "llm_done", "turn": 16, "model": "qwen3-coder:30b", "duration_ms": 4029, "prompt_tokens": 3270}
+{"type": "tool_done", "turn": 16, "tool": "read_file", "ok": true, "args_preview": "{'path': 'README.md'}", "result_chars": 55}
+{"type": "llm_done", "turn": 17, "model": "qwen3-coder:30b", "duration_ms": 4072, "prompt_tokens": 3326}
+{"type": "tool_done", "turn": 17, "tool": "read_file", "ok": true, "args_preview": "{'path': 'project.godot'}", "result_chars": 4895}
+{"type": "llm_done", "turn": 18, "model": "qwen3-coder:30b", "duration_ms": 7636, "prompt_tokens": 3641}
+{"type": "tool_done", "turn": 18, "tool": "list_files", "ok": true, "args_preview": "{'path': 'scripts'}", "result_chars": 3912}
+{"type": "llm_done", "turn": 19, "model": "qwen3-coder:30b", "duration_ms": 7217, "prompt_tokens": 3149}
+{"type": "tool_done", "turn": 19, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 291}
+{"type": "llm_done", "turn": 20, "model": "qwen3-coder:30b", "duration_ms": 4290, "prompt_tokens": 3297}
+{"type": "tool_done", "turn": 20, "tool": "read_file", "ok": true, "args_preview": "{'path': 'README.md'}", "result_chars": 55}
+{"type": "llm_done", "turn": 21, "model": "qwen3-coder:30b", "duration_ms": 4255, "prompt_tokens": 3353}
+{"type": "tool_done", "turn": 21, "tool": "read_file", "ok": true, "args_preview": "{'path': 'project.godot'}", "result_chars": 4895}
+{"type": "llm_done", "turn": 22, "model": "qwen3-coder:30b", "duration_ms": 8313, "prompt_tokens": 3668}
+{"type": "tool_done", "turn": 22, "tool": "list_files", "ok": true, "args_preview": "{'path': 'scenes'}", "result_chars": 540}
+{"type": "llm_done", "turn": 23, "model": "qwen3-coder:30b", "duration_ms": 4648, "prompt_tokens": 3958}
+{"type": "tool_done", "turn": 23, "tool": "read_file", "ok": true, "args_preview": "{'path': 'scenes/main_3d.tscn'}", "result_chars": 6229}
+{"type": "llm_done", "turn": 24, "model": "qwen3-coder:30b", "duration_ms": 72569, "prompt_tokens": 2050}

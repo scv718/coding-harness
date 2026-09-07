@@ -1,0 +1,6 @@
+{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 64485, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 6138, "prompt_tokens": 3253}
+{"type": "tool_done", "turn": 2, "tool": "run_command", "ok": true, "args_preview": "{'command': 'dir tests\\\\'}", "result_chars": 13533}
+{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 47094, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 7964, "prompt_tokens": 2878}
+{"type": "tool_done", "turn": 4, "tool": "task_complete", "ok": true, "args_preview": "{'summary': 'No actual modifications were made to any files in the repository. The analysis provided a summary of the file listing, including total count, sizes", "result_chars": 26}

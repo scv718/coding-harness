@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 7,
+  "tool_events": 5,
+  "elapsed_seconds": 186.2,
+  "usage": {
+    "prompt_tokens": 19424,
+    "completion_tokens": 2453,
+    "total_tokens": 21877
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "No actual file changes were made as the request only asked for analysis of existing .gd and .uid files. The task was to analyze the directory listing provided, which has been completed with a summary explanation."
+}

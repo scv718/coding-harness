@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 23,
+  "tool_events": 20,
+  "elapsed_seconds": 270.4,
+  "usage": {
+    "prompt_tokens": 76269,
+    "completion_tokens": 3539,
+    "total_tokens": 79808
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "The analysis was limited to interpreting test results and verifying existing code structure. No code changes were made. The task is complete as per instructions."
+}

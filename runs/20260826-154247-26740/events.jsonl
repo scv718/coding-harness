@@ -1,0 +1,9 @@
+{"type": "llm_done", "turn": 1, "model": "stealth/ox-alpha", "duration_ms": 9621, "prompt_tokens": 1447}
+{"type": "tool_done", "turn": 1, "tool": "read_file", "ok": true, "result_chars": 84}
+{"type": "tool_done", "turn": 1, "tool": "read_file", "ok": true, "result_chars": 314}
+{"type": "llm_done", "turn": 2, "model": "stealth/ox-alpha", "duration_ms": 6683, "prompt_tokens": 1625}
+{"type": "tool_done", "turn": 2, "tool": "edit_file", "ok": true, "result_chars": 48}
+{"type": "llm_done", "turn": 3, "model": "stealth/ox-alpha", "duration_ms": 10492, "prompt_tokens": 1678}
+{"type": "tool_done", "turn": 3, "tool": "run_command", "ok": true, "result_chars": 129}
+{"type": "llm_done", "turn": 4, "model": "stealth/ox-alpha", "duration_ms": 7555, "prompt_tokens": 1724}
+{"type": "tool_done", "turn": 4, "tool": "task_complete", "ok": true, "result_chars": 26}

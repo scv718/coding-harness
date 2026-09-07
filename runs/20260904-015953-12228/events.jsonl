@@ -1,0 +1,36 @@
+{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 3925, "prompt_tokens": 2142}
+{"type": "tool_done", "turn": 3, "tool": "list_files", "ok": true, "args_preview": "{'path': ''}", "result_chars": 281}
+{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 3906, "prompt_tokens": 2259}
+{"type": "tool_done", "turn": 4, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4328}
+{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 8253, "prompt_tokens": 4077}
+{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 32456, "prompt_tokens": 4078}
+{"type": "llm_done", "turn": 7, "model": "qwen3-coder:30b", "duration_ms": 10212, "prompt_tokens": 2280}
+{"type": "tool_done", "turn": 7, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4328}
+{"type": "llm_done", "turn": 8, "model": "qwen3-coder:30b", "duration_ms": 16673, "prompt_tokens": 4028}
+{"type": "llm_done", "turn": 9, "model": "qwen3-coder:30b", "duration_ms": 12682, "prompt_tokens": 4091}
+{"type": "llm_done", "turn": 10, "model": "qwen3-coder:30b", "duration_ms": 7481, "prompt_tokens": 1973}
+{"type": "llm_done", "turn": 11, "model": "qwen3-coder:30b", "duration_ms": 5449, "prompt_tokens": 2054}
+{"type": "tool_done", "turn": 11, "tool": "read_file", "ok": false, "args_preview": "{'path': 'task0135_test.gd'}", "result_chars": 41}
+{"type": "llm_done", "turn": 12, "model": "qwen3-coder:30b", "duration_ms": 4064, "prompt_tokens": 2143}
+{"type": "tool_done", "turn": 12, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 281}
+{"type": "llm_done", "turn": 13, "model": "qwen3-coder:30b", "duration_ms": 3701, "prompt_tokens": 2276}
+{"type": "tool_done", "turn": 13, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4328}
+{"type": "llm_done", "turn": 14, "model": "qwen3-coder:30b", "duration_ms": 89011, "prompt_tokens": 4081}
+{"type": "llm_done", "turn": 15, "model": "qwen3-coder:30b", "duration_ms": 12038, "prompt_tokens": 3723}
+{"type": "tool_done", "turn": 15, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 281}
+{"type": "llm_done", "turn": 16, "model": "qwen3-coder:30b", "duration_ms": 4098, "prompt_tokens": 3865}
+{"type": "tool_done", "turn": 16, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests/'}", "result_chars": 4328}
+{"type": "llm_done", "turn": 17, "model": "qwen3-coder:30b", "duration_ms": 117077, "prompt_tokens": 4090}
+{"type": "llm_done", "turn": 18, "model": "qwen3-coder:30b", "duration_ms": 5221, "prompt_tokens": 1811}
+{"type": "tool_done", "turn": 18, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 281}
+{"type": "llm_done", "turn": 19, "model": "qwen3-coder:30b", "duration_ms": 5979, "prompt_tokens": 1952}
+{"type": "tool_done", "turn": 19, "tool": "list_files", "ok": true, "args_preview": "{'path': 'scripts'}", "result_chars": 3912}
+{"type": "llm_done", "turn": 20, "model": "qwen3-coder:30b", "duration_ms": 6766, "prompt_tokens": 3388}
+{"type": "tool_done", "turn": 20, "tool": "list_files", "ok": true, "args_preview": "{'path': 'scenes'}", "result_chars": 540}
+{"type": "llm_done", "turn": 21, "model": "qwen3-coder:30b", "duration_ms": 4830, "prompt_tokens": 3666}
+{"type": "tool_done", "turn": 21, "tool": "read_file", "ok": true, "args_preview": "{'path': 'scripts/PlayerController.gd'}", "result_chars": 6995}
+{"type": "llm_done", "turn": 22, "model": "qwen3-coder:30b", "duration_ms": 66160, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 23, "model": "qwen3-coder:30b", "duration_ms": 10926, "prompt_tokens": 3299}
+{"type": "tool_done", "turn": 23, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 281}
+{"type": "llm_done", "turn": 24, "model": "qwen3-coder:30b", "duration_ms": 5519, "prompt_tokens": 3432}
+{"type": "tool_done", "turn": 24, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 281}

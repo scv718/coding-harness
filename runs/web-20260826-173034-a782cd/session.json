@@ -1,0 +1,9 @@
+{
+  "run_id": "web-20260826-173034-a782cd",
+  "mode": "single",
+  "agent": "coding",
+  "model": "stealth/ox-alpha",
+  "workdir": "C:\\Users\\skfnx\\AppData\\Local\\Temp\\opencode\\harness-ui2\\repo",
+  "worktree": "ui2a",
+  "title": "UI2 fix add"
+}

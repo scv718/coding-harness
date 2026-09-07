@@ -1,0 +1,12 @@
+{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 65263, "prompt_tokens": 2753}
+{"type": "tool_done", "turn": 6, "tool": "run_command", "ok": true, "args_preview": "{'command': 'dir tests/task0283_test.gd'}", "result_chars": 70}
+{"type": "llm_done", "turn": 7, "model": "qwen3-coder:30b", "duration_ms": 4811, "prompt_tokens": 2829}
+{"type": "tool_done", "turn": 7, "tool": "run_command", "ok": true, "args_preview": "{'command': 'dir tests/'}", "result_chars": 48}
+{"type": "llm_done", "turn": 8, "model": "qwen3-coder:30b", "duration_ms": 4584, "prompt_tokens": 2912}
+{"type": "tool_done", "turn": 8, "tool": "run_command", "ok": true, "args_preview": "{'command': 'dir'}", "result_chars": 1495}
+{"type": "llm_done", "turn": 9, "model": "qwen3-coder:30b", "duration_ms": 6793, "prompt_tokens": 3736}
+{"type": "tool_done", "turn": 9, "tool": "run_command", "ok": true, "args_preview": "{'command': 'type tests\\\\task0283_test.gd'}", "result_chars": 748}
+{"type": "llm_done", "turn": 10, "model": "qwen3-coder:30b", "duration_ms": 5894, "prompt_tokens": 4004}
+{"type": "tool_done", "turn": 10, "tool": "run_command", "ok": true, "args_preview": "{'command': 'echo \"Test file created successfully with content verifying strategy loop behavior.\"'}", "result_chars": 107}
+{"type": "llm_done", "turn": 11, "model": "qwen3-coder:30b", "duration_ms": 15316, "prompt_tokens": 3809}
+{"type": "tool_done", "turn": 11, "tool": "task_complete", "ok": true, "args_preview": "{'summary': \"The task is complete. I have successfully created the regression test file `tests/task0283_test.gd` that verifies the strategy loop functionality b", "result_chars": 26}

@@ -1,0 +1,42 @@
+{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 20231, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 6509, "prompt_tokens": 2150}
+{"type": "tool_done", "turn": 2, "tool": "list_files", "ok": false, "args_preview": "{'path': 'res'}", "result_chars": 28}
+{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 3417, "prompt_tokens": 2242}
+{"type": "tool_done", "turn": 3, "tool": "list_files", "ok": true, "args_preview": "{'path': ''}", "result_chars": 281}
+{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 3692, "prompt_tokens": 2359}
+{"type": "tool_done", "turn": 4, "tool": "list_files", "ok": true, "args_preview": "{'path': 'scripts'}", "result_chars": 3863}
+{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 6451, "prompt_tokens": 3738}
+{"type": "tool_done", "turn": 5, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4328}
+{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 8058, "prompt_tokens": 3963}
+{"type": "tool_done", "turn": 6, "tool": "read_file", "ok": true, "args_preview": "{'path': 'tests/task0062_test.gd'}", "result_chars": 8044}
+{"type": "llm_done", "turn": 7, "model": "qwen3-coder:30b", "duration_ms": 46476, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 8, "model": "qwen3-coder:30b", "duration_ms": 5171, "prompt_tokens": 2793}
+{"type": "tool_done", "turn": 8, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 281}
+{"type": "llm_done", "turn": 9, "model": "qwen3-coder:30b", "duration_ms": 3974, "prompt_tokens": 2903}
+{"type": "tool_done", "turn": 9, "tool": "read_file", "ok": false, "args_preview": "{}", "result_chars": 133}
+{"type": "llm_done", "turn": 10, "model": "qwen3-coder:30b", "duration_ms": 3373, "prompt_tokens": 2955}
+{"type": "tool_done", "turn": 10, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 281}
+{"type": "llm_done", "turn": 11, "model": "qwen3-coder:30b", "duration_ms": 3858, "prompt_tokens": 3065}
+{"type": "tool_done", "turn": 11, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4328}
+{"type": "llm_done", "turn": 12, "model": "qwen3-coder:30b", "duration_ms": 7025, "prompt_tokens": 4094}
+{"type": "llm_done", "turn": 13, "model": "qwen3-coder:30b", "duration_ms": 9456, "prompt_tokens": 4094}
+{"type": "llm_done", "turn": 14, "model": "qwen3-coder:30b", "duration_ms": 12073, "prompt_tokens": 4077}
+{"type": "llm_done", "turn": 15, "model": "qwen3-coder:30b", "duration_ms": 10239, "prompt_tokens": 2009}
+{"type": "tool_done", "turn": 15, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 281}
+{"type": "llm_done", "turn": 16, "model": "qwen3-coder:30b", "duration_ms": 4131, "prompt_tokens": 2182}
+{"type": "tool_done", "turn": 16, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4328}
+{"type": "llm_done", "turn": 17, "model": "qwen3-coder:30b", "duration_ms": 20909, "prompt_tokens": 4042}
+{"type": "llm_done", "turn": 18, "model": "qwen3-coder:30b", "duration_ms": 11257, "prompt_tokens": 4041}
+{"type": "tool_done", "turn": 18, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 281}
+{"type": "llm_done", "turn": 19, "model": "qwen3-coder:30b", "duration_ms": 4361, "prompt_tokens": 1966}
+{"type": "tool_done", "turn": 19, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4328}
+{"type": "llm_done", "turn": 20, "model": "qwen3-coder:30b", "duration_ms": 8159, "prompt_tokens": 4066}
+{"type": "tool_done", "turn": 20, "tool": "run_command", "ok": true, "args_preview": "{'command': 'ls -la'}", "result_chars": 119}
+{"type": "llm_done", "turn": 21, "model": "qwen3-coder:30b", "duration_ms": 4603, "prompt_tokens": 4014}
+{"type": "tool_done", "turn": 21, "tool": "run_command", "ok": true, "args_preview": "{'command': 'dir'}", "result_chars": 1461}
+{"type": "llm_done", "turn": 22, "model": "qwen3-coder:30b", "duration_ms": 5980, "prompt_tokens": 2636}
+{"type": "tool_done", "turn": 22, "tool": "read_file", "ok": true, "args_preview": "{'path': 'README.md'}", "result_chars": 55}
+{"type": "llm_done", "turn": 23, "model": "qwen3-coder:30b", "duration_ms": 4325, "prompt_tokens": 2692}
+{"type": "tool_done", "turn": 23, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 281}
+{"type": "llm_done", "turn": 24, "model": "qwen3-coder:30b", "duration_ms": 4429, "prompt_tokens": 2810}
+{"type": "tool_done", "turn": 24, "tool": "read_file", "ok": true, "args_preview": "{'path': 'project.godot'}", "result_chars": 4895}

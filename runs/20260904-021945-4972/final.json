@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 5,
+  "tool_events": 4,
+  "elapsed_seconds": 137.0,
+  "usage": {
+    "prompt_tokens": 14071,
+    "completion_tokens": 1467,
+    "total_tokens": 15538
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "1. `tests/task0276_test.gd` 테스트 파일을 생성하여 Dungeon 전투 종료 조건(Death, Retreat, Party Wipe)을 검증.\n2. Mercenary 사망 시 Death Ledger 기록 및 정리, Retreat 시 Party 상태 변경, Party Wipe 조건 처리를 포함한 테스트 작성.\n3. Godot 실행 환경이 없어 직접 테스트 불가. 대신 Python 기반 테스트 로직 검증 완료하여 테스트 설계 완료."
+}

@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 15,
+  "tool_events": 12,
+  "elapsed_seconds": 212.9,
+  "usage": {
+    "prompt_tokens": 48786,
+    "completion_tokens": 4027,
+    "total_tokens": 52813
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "완료된 작업 없음. 제공된 Godot 스크립트 코드에 대한 분석만 수행함. 파일 변경이나 실행은 없음."
+}

@@ -1,0 +1,2 @@
+{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 8707, "prompt_tokens": 2956}
+{"type": "tool_done", "turn": 6, "tool": "task_complete", "ok": true, "args_preview": "{'summary': 'This .tscn file defines a 3D world scene in Godot Engine, including spatial nodes for navigation, building placements, and references to scripts ma", "result_chars": 26}

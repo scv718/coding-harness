@@ -1,0 +1,10 @@
+{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 68037, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 7853, "prompt_tokens": 1936}
+{"type": "tool_done", "turn": 2, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 281}
+{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 3914, "prompt_tokens": 2054}
+{"type": "tool_done", "turn": 3, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4328}
+{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 8519, "prompt_tokens": 4066}
+{"type": "tool_done", "turn": 4, "tool": "read_file", "ok": true, "args_preview": "{'path': 'tests/task0147_test.gd'}", "result_chars": 15934}
+{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 54524, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 8196, "prompt_tokens": 2828}
+{"type": "tool_done", "turn": 6, "tool": "task_complete", "ok": true, "args_preview": "{'summary': 'The task involved analyzing a Godot GDScript test file for enemy spawning, player death detection, and phase transitions in a tactical game. No act", "result_chars": 26}

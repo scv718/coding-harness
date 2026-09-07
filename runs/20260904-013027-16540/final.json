@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 8,
+  "tool_events": 5,
+  "elapsed_seconds": 14.7,
+  "usage": {
+    "prompt_tokens": 20975,
+    "completion_tokens": 1471,
+    "total_tokens": 22446
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "The task involved analyzing a Godot GDScript test file for enemy spawning, player death detection, and phase transitions in a tactical game. No actual file changes were required; only the content was interpreted and explained in detail. The analysis covered phase machine logic, enemy handling, camera state management, and validation checks performed throughout the test lifecycle."
+}

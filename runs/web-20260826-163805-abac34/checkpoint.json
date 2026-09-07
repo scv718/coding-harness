@@ -1,0 +1,1 @@
+{"version": 2, "type": "chat", "updated_at": "2026-08-26T16:38:06", "status": "completed", "model": "stealth/ox-alpha", "provider": "model-router", "turns": 0, "usage": {}, "messages": [{"role": "system", "content": "You are a helpful, concise assistant. Answer directly; you have no tools in this mode."}]}

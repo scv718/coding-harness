@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 6,
+  "tool_events": 5,
+  "elapsed_seconds": 8.9,
+  "usage": {
+    "prompt_tokens": 16512,
+    "completion_tokens": 1433,
+    "total_tokens": 17945
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "This .tscn file defines a 3D world scene in Godot Engine, including spatial nodes for navigation, building placements, and references to scripts managing game systems such as content generation, camera control, HUD, and encounter spawning. The structure supports modular design using external resources and instances."
+}

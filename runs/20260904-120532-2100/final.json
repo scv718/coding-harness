@@ -1,0 +1,15 @@
+{
+  "status": "max_turns",
+  "success": false,
+  "turns": 24,
+  "tool_events": 21,
+  "elapsed_seconds": 226.2,
+  "usage": {
+    "prompt_tokens": 74529,
+    "completion_tokens": 2797,
+    "total_tokens": 77326
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "(stopped: max turns (24) reached)"
+}

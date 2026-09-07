@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 2,
+  "tool_events": 2,
+  "elapsed_seconds": 14.0,
+  "usage": {
+    "prompt_tokens": 3606,
+    "completion_tokens": 98,
+    "total_tokens": 3704
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "Created hello.txt file with content \"hello world\" exactly as specified."
+}

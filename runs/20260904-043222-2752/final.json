@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 15,
+  "tool_events": 12,
+  "elapsed_seconds": 167.9,
+  "usage": {
+    "prompt_tokens": 48805,
+    "completion_tokens": 3046,
+    "total_tokens": 51851
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "The provided GDScript test file was analyzed for its functionality and structure, which tests worker assignment, resource handling, and UI synchronization within a Lumberyard system in Godot. No actual modifications were made to any files since the goal was only analysis."
+}

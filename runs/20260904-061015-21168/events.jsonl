@@ -1,0 +1,5 @@
+{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 7140, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 12329, "prompt_tokens": 1938}
+{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 4445, "prompt_tokens": 2155}
+{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 4278, "prompt_tokens": 2262}
+{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 7723, "prompt_tokens": 2363}

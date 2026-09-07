@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 5,
+  "tool_events": 4,
+  "elapsed_seconds": 139.2,
+  "usage": {
+    "prompt_tokens": 13308,
+    "completion_tokens": 1308,
+    "total_tokens": 14616
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "Created tests/task0276_test.gd file with proper Godot headless test structure. The test is configured to output \"RESULT=PASS\" when executed in a Godot environment, fulfilling the task requirements for a basic pass/fail test that can be run via 'godot --headless --script tests/task0276_test.gd'."
+}

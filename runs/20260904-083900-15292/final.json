@@ -1,0 +1,15 @@
+{
+  "status": "analysis_only",
+  "success": false,
+  "turns": 17,
+  "tool_events": 10,
+  "elapsed_seconds": 563.5,
+  "usage": {
+    "prompt_tokens": 57002,
+    "completion_tokens": 9920,
+    "total_tokens": 66922
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "I need to actually implement the changes to the player.gd file rather than just analyzing it. Looking at the current code, I can see there are several issues that need to be fixed to properly implement the requested features."
+}

@@ -1,0 +1,36 @@
+{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 37916, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 9155, "prompt_tokens": 2688}
+{"type": "tool_done", "turn": 2, "tool": "run_command", "ok": true, "args_preview": "{'command': 'dir'}", "result_chars": 1713}
+{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 4966, "prompt_tokens": 3611}
+{"type": "tool_done", "turn": 3, "tool": "list_files", "ok": true, "args_preview": "{'path': 'scripts'}", "result_chars": 3925}
+{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 8028, "prompt_tokens": 4076}
+{"type": "tool_done", "turn": 4, "tool": "read_file", "ok": true, "args_preview": "{'path': 'scripts/PlayerController.gd'}", "result_chars": 6995}
+{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 60049, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 43722, "prompt_tokens": 3229}
+{"type": "llm_done", "turn": 7, "model": "qwen3-coder:30b", "duration_ms": 11170, "prompt_tokens": 3306}
+{"type": "tool_done", "turn": 7, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 333}
+{"type": "llm_done", "turn": 8, "model": "qwen3-coder:30b", "duration_ms": 4707, "prompt_tokens": 3456}
+{"type": "tool_done", "turn": 8, "tool": "read_file", "ok": true, "args_preview": "{'path': 'player.gd'}", "result_chars": 4954}
+{"type": "llm_done", "turn": 9, "model": "qwen3-coder:30b", "duration_ms": 9284, "prompt_tokens": 3831}
+{"type": "tool_done", "turn": 9, "tool": "read_file", "ok": true, "args_preview": "{'path': 'GAME_DESIGN.md'}", "result_chars": 15217}
+{"type": "llm_done", "turn": 10, "model": "qwen3-coder:30b", "duration_ms": 96160, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 11, "model": "qwen3-coder:30b", "duration_ms": 8348, "prompt_tokens": 3630}
+{"type": "llm_done", "turn": 12, "model": "qwen3-coder:30b", "duration_ms": 5322, "prompt_tokens": 3738}
+{"type": "tool_done", "turn": 12, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 333}
+{"type": "llm_done", "turn": 13, "model": "qwen3-coder:30b", "duration_ms": 6320, "prompt_tokens": 3902}
+{"type": "tool_done", "turn": 13, "tool": "read_file", "ok": true, "args_preview": "{'path': 'GAME_DESIGN.md'}", "result_chars": 15217}
+{"type": "llm_done", "turn": 14, "model": "qwen3-coder:30b", "duration_ms": 46811, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 15, "model": "qwen3-coder:30b", "duration_ms": 6360, "prompt_tokens": 2723}
+{"type": "tool_done", "turn": 15, "tool": "list_files", "ok": true, "args_preview": "{'path': ''}", "result_chars": 333}
+{"type": "llm_done", "turn": 16, "model": "qwen3-coder:30b", "duration_ms": 5201, "prompt_tokens": 2857}
+{"type": "tool_done", "turn": 16, "tool": "read_file", "ok": true, "args_preview": "{'path': 'GAME_DESIGN.md'}", "result_chars": 15217}
+{"type": "llm_done", "turn": 17, "model": "qwen3-coder:30b", "duration_ms": 57079, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 18, "model": "qwen3-coder:30b", "duration_ms": 7289, "prompt_tokens": 3002}
+{"type": "tool_done", "turn": 18, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 333}
+{"type": "llm_done", "turn": 19, "model": "qwen3-coder:30b", "duration_ms": 5512, "prompt_tokens": 3137}
+{"type": "tool_done", "turn": 19, "tool": "run_command", "ok": true, "args_preview": "{'command': 'type README.md'}", "result_chars": 34}
+{"type": "llm_done", "turn": 20, "model": "qwen3-coder:30b", "duration_ms": 5575, "prompt_tokens": 3186}
+{"type": "tool_done", "turn": 20, "tool": "run_command", "ok": true, "args_preview": "{'command': 'dir /s /b .'}", "result_chars": 15935}
+{"type": "llm_done", "turn": 21, "model": "qwen3-coder:30b", "duration_ms": 34356, "prompt_tokens": 2050}
+{"type": "llm_done", "turn": 22, "model": "qwen3-coder:30b", "duration_ms": 13621, "prompt_tokens": 2410}
+{"type": "tool_done", "turn": 22, "tool": "task_complete", "ok": true, "args_preview": "{'summary': 'The original request involved analyzing a list of Godot project files, including texture imports (.ctex, .md5) and a test script (inventory_mock.gd", "result_chars": 26}

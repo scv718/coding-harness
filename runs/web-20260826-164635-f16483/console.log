@@ -1,0 +1,15 @@
+[chat] type 'exit' (or Ctrl+C/Ctrl+Z) to end
+
+[stealth/ox-alpha | 1.8s]
+pong
+
+
+================================================================
+STATUS : COMPLETED
+TURNS  : 1   TOOL CALLS: 0   COMPACTIONS: 0
+TIME   : 1.8s
+TOKENS : prompt=117 completion=20 total=137
+----------------------------------------------------------------
+conversation ended (1 turns)
+================================================================
+[harness] artifacts: D:\coding-harness\runs\web-20260826-164635-f16483

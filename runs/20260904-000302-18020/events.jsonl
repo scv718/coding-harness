@@ -1,0 +1,4 @@
+{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 8153, "prompt_tokens": 1776}
+{"type": "tool_done", "turn": 1, "tool": "write_file", "ok": true, "args_preview": "{'path': 'hello.txt', 'content': 'hello world'}", "result_chars": 28}
+{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 5830, "prompt_tokens": 1830}
+{"type": "tool_done", "turn": 2, "tool": "task_complete", "ok": true, "args_preview": "{'summary': 'Created hello.txt file with content \"hello world\" exactly as specified.'}", "result_chars": 26}

@@ -1,0 +1,15 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 1,
+  "tool_events": 0,
+  "elapsed_seconds": 7.0,
+  "usage": {
+    "prompt_tokens": 2050,
+    "completion_tokens": 22,
+    "total_tokens": 2072
+  },
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "구현 요약: 변경된 파일 없음 - 구현 자체가 이루어지지 않았습니다."
+}

@@ -1,0 +1,11 @@
+{
+  "status": "completed",
+  "success": true,
+  "turns": 0,
+  "tool_events": 0,
+  "elapsed_seconds": 0.0,
+  "usage": {},
+  "verdict": null,
+  "finish_notes": [],
+  "final_text": "conversation ended (0 turns)"
+}
