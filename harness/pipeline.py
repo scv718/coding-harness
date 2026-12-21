@@ -25,7 +25,7 @@ def _parse_verdict(text):
 
 
 class PhaseReport:
-    def __init__(self, role, model_label, result):
+    def __init__(self, role, model_label, result, messages=None):
         self.role = role
         self.model_label = model_label
         self.status = result.status
@@ -34,6 +34,7 @@ class PhaseReport:
         self.usage = result.usage
         self.elapsed_seconds = result.elapsed_seconds
         self.final_text = result.final_text
+        self.messages = list(messages or [])
 
 
 class PipelineOutcome:
@@ -65,13 +66,25 @@ class PipelineOutcome:
     def elapsed_seconds(self):
         return sum(p.elapsed_seconds for p in self.phases)
 
+    @property
+    def transcript(self):
+        """Every phase's conversation in order, each led by a phase marker."""
+        out = []
+        for p in self.phases:
+            out.append({"role": "phase",
+                        "content": "{} ({})".format(p.role, p.model_label)})
+            out.extend(p.messages)
+        return out
+
 
 def run_pipeline(router, role_models, tool_ctx, task, *,
                  max_turns=40, total_timeout=None, quiet=False,
                  temperature=None, max_tokens=None, extra_body=None,
                  review_rounds=1, checkpoint_dir=None,
-                 compact_chars=240000, keep_messages=12,
-                 enable_compaction=True, run_meta=None):
+                 compact_chars=None, keep_messages=12,
+                 enable_compaction=True, run_meta=None,
+                 event_sink=None, inbox_path=None,
+                 num_ctx=None, text_tool_calls=True):
     started = time.time()
     deadline = started + total_timeout if total_timeout else None
 
@@ -84,11 +97,19 @@ def run_pipeline(router, role_models, tool_ctx, task, *,
     outcome = PipelineOutcome()
     meta = dict(run_meta or {})
 
+    def emit(event):
+        if event_sink is not None:
+            try:
+                event_sink(event)
+            except Exception:
+                pass
+
     def tools_for(role):
         spec = get_spec(role)
         return list(spec.allowed_tools) if spec.allowed_tools is not None else None
 
     def make_loop(role, system_prompt, phase_task, turn_cap):
+        models = get_spec(role).model_policy
         ckpt = None
         if checkpoint_dir:
             ckpt = os.path.join(
@@ -97,11 +118,19 @@ def run_pipeline(router, role_models, tool_ctx, task, *,
             router, role_models[role], tool_ctx,
             system_prompt=system_prompt, max_turns=turn_cap,
             total_timeout=remaining() if remaining() is not None else None,
-            quiet=quiet, temperature=temperature, max_tokens=max_tokens,
+            quiet=quiet,
+            temperature=(temperature if temperature is not None
+                         else models.temperature),
+            max_tokens=max_tokens, num_ctx=num_ctx or models.num_ctx,
+            text_tool_calls=text_tool_calls,
             extra_body=extra_body, allowed_tools=tools_for(role),
             checkpoint_path=ckpt, enable_compaction=enable_compaction,
             compact_chars=compact_chars, keep_messages=keep_messages,
-            run_meta=dict(meta, phase=role))
+            run_meta=dict(meta, phase=role),
+            completion_policy=get_spec(role).completion,
+            event_sink=(None if event_sink is None else
+                        lambda event: event_sink(dict(event, phase=role))),
+            inbox_path=inbox_path)
         return loop
 
     def execute(role, phase_task, turn_cap):
@@ -112,8 +141,12 @@ def run_pipeline(router, role_models, tool_ctx, task, *,
             return report
         spec = get_spec(role)
         loop = make_loop(role, spec.system_prompt, phase_task, turn_cap)
+        emit({"type": "phase_start", "phase": role,
+              "model": role_models[role]})
         result = loop.run(phase_task)
-        report = PhaseReport(role, role_models[role], result)
+        emit({"type": "phase_done", "phase": role, "status": result.status,
+              "turns": result.turns_used})
+        report = PhaseReport(role, role_models[role], result, loop.messages)
         outcome.phases.append(report)
         return report
 

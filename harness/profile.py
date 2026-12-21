@@ -1,6 +1,22 @@
 """Project profile loader (.project-agent.toml) for per-project behaviour."""
 import os
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        tomllib = None
+
+
+def load_toml(path):
+    if tomllib is None:
+        raise RuntimeError(
+            "reading {} needs Python 3.11+ (or `pip install tomli` on "
+            "3.10)".format(path))
+    with open(path, "rb") as fh:
+        return tomllib.load(fh)
 
 
 class Profile:
@@ -11,6 +27,8 @@ class Profile:
         self.rules_files = [str(f) for f in data.get("rules_files", [])]
         self.env = {str(k): str(v) for k, v in data.get("env", {}).items()}
         self.enforce_tests = bool(data.get("enforce_tests", True))
+        self.fallback_encodings = [str(e) for e in
+                                   data.get("fallback_encodings", [])]
 
     def prompt_section(self, default_workdir):
         base = getattr(self, "workdir", None) or default_workdir
@@ -23,7 +41,7 @@ class Profile:
             try:
                 with open(full, "r", encoding="utf-8-sig") as fh:
                     text = fh.read(4000)
-            except OSError as exc:
+            except (OSError, UnicodeError) as exc:
                 parts.append("Rule file {}: unreadable ({})".format(rel, exc))
                 continue
             note = "" if len(text) < 4000 else "\n[truncated at 4000 chars]"
@@ -39,8 +57,7 @@ def load_profile(workdir, explicit_path=None):
         if explicit_path:
             raise FileNotFoundError("profile not found: {}".format(explicit_path))
         return None
-    with open(path, "rb") as fh:
-        data = tomllib.load(fh)
+    data = load_toml(path)
     profile = Profile(path, data if isinstance(data, dict) else {})
     profile.workdir = os.path.dirname(os.path.realpath(path))
     return profile

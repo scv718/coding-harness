@@ -5,11 +5,16 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 
-from .runs import _acquire_lock
-from .tools import execute_tool, get_tool_specs, run_command_internal
+from .context import ContextMeter, cut_to_tokens
+from .providers import ToolCall
+from .runs import _acquire_lock, _release_lock
+from .textcalls import recover_tool_calls
+from .tools import (PLATFORM_NAME, execute_tool, get_tool_specs,
+                    run_command_internal)
 
-SYSTEM_PROMPT = """You are an autonomous agent working inside a fixed working directory on Windows.
+SYSTEM_PROMPT = """You are an autonomous agent working inside a fixed working directory on {platform}.
 
 Rules:
 - Inspect state before acting; act with focused, minimal steps.
@@ -17,11 +22,16 @@ Rules:
 - Paths are relative to the working directory; escaping it is impossible and will error.
 - You cannot ask the human questions. Make reasonable assumptions and proceed.
 - When the goal is fully met AND verified, call task_complete with a short summary of what was done.
-"""
+""".format(platform=PLATFORM_NAME)
 
 DEFAULT_COMPACT_CHARS = 240000
 DEFAULT_KEEP_MESSAGES = 12
 TOOL_LOOP_STALL_THRESHOLD = 3
+
+INTERRUPTED_CALL_NOTE = ("ERROR: the run was interrupted before this tool call "
+                         "finished. Its effect is unknown - inspect the current "
+                         "state before retrying.")
+TIMEOUT_CALL_NOTE = "ERROR: not executed - the global timeout was reached."
 
 _SANITIZE_ARG_KEYS = frozenset({"path", "query", "pattern", "glob", "dir", "directory",
                                 "search", "file_path", "filepath", "target"})
@@ -63,6 +73,50 @@ def changed_files(tool_ctx):
         return []
 
 
+def workspace_fingerprint(tool_ctx):
+    """Cheap change detector: git status lines plus size/mtime of each path."""
+    root = tool_ctx.sandbox.root
+    parts = []
+    for line in changed_files(tool_ctx):
+        path = line[3:].split(" -> ")[-1].strip().strip('"')
+        try:
+            st = os.stat(os.path.join(root, path))
+            parts.append((line, st.st_size, st.st_mtime_ns))
+        except OSError:
+            parts.append((line, None, None))
+    return tuple(parts)
+
+
+def close_dangling_tool_calls(messages, note):
+    """Give every assistant tool call a tool reply.
+
+    A run cut off mid-turn leaves tool calls without results, and the API
+    rejects such a transcript on the next request."""
+    added = 0
+    i = 0
+    while i < len(messages):
+        calls = (messages[i].get("tool_calls")
+                 if messages[i].get("role") == "assistant" else None)
+        i += 1
+        if not calls:
+            continue
+        answered = set()
+        while i < len(messages) and messages[i].get("role") == "tool":
+            answered.add(messages[i].get("tool_call_id"))
+            i += 1
+        for index, tc in enumerate(calls):
+            call_id = tc.get("id") or "call_{}".format(index)
+            if call_id in answered:
+                continue
+            messages.insert(i, {
+                "role": "tool", "tool_call_id": call_id,
+                "name": (tc.get("function") or {}).get("name") or "",
+                "content": note})
+            i += 1
+            added += 1
+    return added
+
+
 def last_tool_output(messages, marker="exit_code", cap=2500):
     for msg in reversed(messages):
         if msg.get("role") == "tool":
@@ -77,9 +131,10 @@ class AgentLoop:
                  max_turns=40, total_timeout=None, quiet=False,
                  temperature=None, max_tokens=None, extra_body=None,
                  allowed_tools=None, checkpoint_path=None,
-                 enable_compaction=True, compact_chars=DEFAULT_COMPACT_CHARS,
+                 enable_compaction=True, compact_chars=None,
                  keep_messages=DEFAULT_KEEP_MESSAGES, run_meta=None,
-                 event_sink=None, completion_policy=None, inbox_path=None):
+                 event_sink=None, completion_policy=None, inbox_path=None,
+                 num_ctx=None, text_tool_calls=True):
         self.provider = provider
         self.model = model
         self.tool_ctx = tool_ctx
@@ -89,6 +144,7 @@ class AgentLoop:
             section = profile.prompt_section(tool_ctx.sandbox.root)
             if section:
                 base_prompt += section
+        base_prompt += tool_ctx.sandbox.prompt_section()
         self.system_prompt = base_prompt
         self.max_turns = int(max_turns)
         self.total_timeout = float(total_timeout) if total_timeout else None
@@ -96,14 +152,29 @@ class AgentLoop:
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.extra_body = extra_body
-        self.allowed_tools = set(allowed_tools) if allowed_tools else None
+        # None = every tool; an empty collection = no tools at all.
+        self.allowed_tools = (set(allowed_tools)
+                              if allowed_tools is not None else None)
         self.checkpoint_path = checkpoint_path
         self.enable_compaction = bool(enable_compaction)
-        self.compact_chars = int(compact_chars)
+        # With a known context length (num_ctx, in tokens) the loop measures
+        # the conversation against that window; an explicit compact_chars
+        # still decides when to compact.
+        self.num_ctx = int(num_ctx) if num_ctx else None
+        self.meter = (ContextMeter(self.num_ctx, max_tokens, self._specs())
+                      if self.num_ctx else None)
+        self.compact_by_tokens = self.meter is not None and compact_chars is None
+        self.compact_chars = int(compact_chars if compact_chars is not None
+                                 else DEFAULT_COMPACT_CHARS)
         self.keep_messages = max(4, int(keep_messages))
+        self.text_tool_calls = bool(text_tool_calls)
         self.run_meta = dict(run_meta or {})
         self.event_sink = event_sink
         self.completion_policy = completion_policy
+        # Conversation-style agents (planner, reviewer, chat) finish by
+        # answering in plain text; task-style agents must call task_complete.
+        self.text_completes = bool(
+            getattr(completion_policy, "text_completes", False))
         self.inbox_path = inbox_path
         self.injected_instructions = 0
         self.usage = {}
@@ -112,7 +183,9 @@ class AgentLoop:
         self.compactions = 0
         self.messages = []
         self._nudges = 0
-        self._tool_sigs = []
+        self._last_call = None
+        self._repeats = 0
+        self._repeat_fingerprint = None
 
     def _emit(self, event):
         sink = getattr(self, "event_sink", None)
@@ -143,18 +216,54 @@ class AgentLoop:
             total += 24
         return total
 
-    def maybe_compact(self, messages):
-        if not self.enable_compaction:
-            return False
-        est = self._estimate_chars(messages)
-        if est <= self.compact_chars or len(messages) < self.keep_messages + 3:
-            return False
+    def _chat(self, **kwargs):
+        if self.num_ctx:
+            kwargs["num_ctx"] = self.num_ctx
+        return self.provider.chat(model=self.model,
+                                  extra_body=self.extra_body, **kwargs)
+
+    def _window_split(self, messages, limit):
+        """Where the kept tail starts when compacting against a token budget:
+        at most keep_messages, and never more than half the budget, so the
+        tail cannot refill the window by itself. Returns (first, tail_start);
+        the task statement stays verbatim when it is small."""
         idx = max(2, len(messages) - self.keep_messages)
         while idx > 2 and messages[idx].get("role") == "tool":
             idx -= 1
-        old = messages[1:idx]
+        while len(messages) - idx > 2 \
+                and self.meter.size(messages[idx:]) > limit // 2:
+            step = idx + 1
+            while step < len(messages) and messages[step].get("role") == "tool":
+                step += 1
+            if step >= len(messages):
+                break
+            idx = step
+        keep_task = (len(messages) > 2
+                     and self.meter.size(messages[1:2]) <= limit // 4)
+        return (2 if keep_task else 1), idx
+
+    def maybe_compact(self, messages):
+        if not self.enable_compaction:
+            return False
+        if self.compact_by_tokens:
+            est, limit, unit = (self.meter.estimate(messages),
+                                self.meter.compact_tokens, "tokens")
+            if est <= limit:
+                return False
+            first, idx = self._window_split(messages, limit)
+            fewest = 2      # one call and its result can already be large
+        else:
+            est, unit = self._estimate_chars(messages), "chars"
+            if est <= self.compact_chars \
+                    or len(messages) < self.keep_messages + 3:
+                return False
+            first, idx = 1, max(2, len(messages) - self.keep_messages)
+            while idx > 2 and messages[idx].get("role") == "tool":
+                idx -= 1
+            fewest = 3
+        old = messages[first:idx]
         tail = messages[idx:]
-        if len(old) < 3 or not tail:
+        if len(old) < fewest or not tail:
             return False
         summary = self._summarize(old)
         if not summary:
@@ -165,10 +274,10 @@ class AgentLoop:
                         "was summarized:\n\n" + summary +
                         "\n\nContinue the task from here."),
         }]
-        messages[:] = messages[:1] + replacement + tail
+        messages[:] = messages[:first] + replacement + tail
         self.compactions += 1
-        self.log("  [compact] {} msgs ~{} chars -> summary + {} kept".format(
-            len(old), est, len(tail)))
+        self.log("  [compact] {} msgs ~{} {} -> summary + {} kept".format(
+            len(old), est, unit, len(tail)))
         self._emit({"type": "compaction", "summarized": len(old),
                     "kept": len(tail)})
         return True
@@ -189,18 +298,28 @@ class AgentLoop:
                 parts.append("[tool_result] " + content[:500])
             else:
                 parts.append("[{}] {}".format(role, content))
-        transcript = "\n".join(parts)[:30000]
-        sys_p = ("You compress coding-agent transcripts. Output terse markdown "
+        transcript = "\n".join(parts)
+        cap = 30000
+        if self.compact_by_tokens:
+            # The summary request has to fit the same window.
+            budget = int(self.meter.compact_tokens * 0.6 / self.meter.ratio)
+            cap = min(cap, len(cut_to_tokens(transcript, budget)))
+        if len(transcript) > cap:
+            head = cap // 3
+            transcript = (transcript[:head]
+                          + "\n[... middle of the transcript omitted ...]\n"
+                          + transcript[len(transcript) - (cap - head):])
+        sys_p = ("You compress agent transcripts. Output terse markdown "
                  "with exactly these sections: GOAL, FILES TOUCHED, KEY DECISIONS, "
-                 "FAILURES/BLOCKERS, TEST STATUS, NEXT STEPS. Preserve exact file "
-                 "paths, command names and error types. No padding.")
+                 "FAILURES/BLOCKERS, TEST STATUS, NEXT STEPS. Under GOAL keep "
+                 "every requirement of the task. Preserve exact file paths, "
+                 "command names and error types. No padding.")
         try:
-            res = self.provider.chat(
-                model=self.model,
+            res = self._chat(
                 messages=[{"role": "system", "content": sys_p},
                           {"role": "user",
                            "content": "Transcript to compress:\n\n" + transcript}],
-                temperature=0.0, max_tokens=1600, extra_body=self.extra_body)
+                temperature=0.0, max_tokens=1600)
             text = (res.content or "").strip()
             return text or None
         except Exception as exc:
@@ -237,11 +356,51 @@ class AgentLoop:
                     pass
                 os.replace(tmp, path)
         finally:
-            try:
-                os.unlink(lock)
-            except OSError:
-                pass
+            _release_lock(lock)
         return messages
+
+    def _is_stalled(self, sig, outcome):
+        """True once the same call keeps returning the same result while the
+        working tree stays unchanged."""
+        key = (sig, hash(outcome))
+        if key != self._last_call:
+            self._last_call = key
+            self._repeats = 1
+            return False
+        self._repeats += 1
+        if self._repeats < TOOL_LOOP_STALL_THRESHOLD - 1:
+            return False
+        fingerprint = workspace_fingerprint(self.tool_ctx)
+        stalled = (self._repeats >= TOOL_LOOP_STALL_THRESHOLD
+                   and fingerprint == self._repeat_fingerprint)
+        self._repeat_fingerprint = fingerprint
+        return stalled
+
+    def _recover_text_calls(self, result, assistant_msg, specs, turn):
+        """Turn tool calls the model wrote as reply text into real ones."""
+        found, remaining, formats = recover_tool_calls(result.content or "",
+                                                       specs)
+        if not found:
+            return
+        calls, stored = [], []
+        for name, arguments in found:
+            call_id = "text_" + uuid.uuid4().hex[:12]
+            calls.append(ToolCall(call_id, name, arguments))
+            stored.append({
+                "id": call_id, "type": "function",
+                "function": {"name": name,
+                             "arguments": json.dumps(arguments,
+                                                     ensure_ascii=False)}})
+        result.tool_calls = calls
+        result.content = remaining
+        assistant_msg["content"] = remaining
+        assistant_msg["tool_calls"] = stored
+        names = [name for name, _ in found]
+        self.log("  [recover] read {} tool call(s) from the reply text "
+                 "({}): {}".format(len(calls), ", ".join(formats),
+                                   ", ".join(names)))
+        self._emit({"type": "tool_calls_recovered", "turn": turn,
+                    "tools": names, "formats": formats})
 
     def pump_inbox(self, messages):
         for text in self.drain_inbox():
@@ -329,6 +488,10 @@ class AgentLoop:
             self.compactions = int(resume_state.get("compactions") or 0)
             self.log("[resume] continuing from checkpoint: {} turns used".format(
                 self.turns_used))
+            closed = close_dangling_tool_calls(messages, INTERRUPTED_CALL_NOTE)
+            if closed:
+                self.log("[resume] {} tool call(s) had no result; marked as "
+                         "interrupted".format(closed))
         else:
             messages = [
                 {"role": "system", "content": self.system_prompt},
@@ -336,18 +499,27 @@ class AgentLoop:
             ]
             task = task_text
         self.messages = messages
+
+        self.tool_ctx.deadline = deadline
+        try:
+            status, final_text = self._run_turns(task, messages, deadline)
+        except KeyboardInterrupt:
+            self.write_checkpoint(task, "interrupted", messages)
+            raise
+        finally:
+            self.tool_ctx.deadline = None
+        self.write_checkpoint(task, status, messages)
+        return RunResult(status=status, final_text=final_text,
+                         turns_used=self.turns_used,
+                         usage=dict(self.usage),
+                         tool_events=self.tool_events,
+                         compactions=self.compactions,
+                         elapsed_seconds=time.time() - self.started)
+
+    def _run_turns(self, task, messages, deadline):
         specs = self._specs()
         status = "error"
         final_text = ""
-
-        def finish(st, text):
-            self.write_checkpoint(task, st, messages)
-            return RunResult(status=st, final_text=text,
-                             turns_used=self.turns_used,
-                             usage=dict(self.usage),
-                             tool_events=self.tool_events,
-                             compactions=self.compactions,
-                             elapsed_seconds=time.time() - self.started)
 
         while True:
             left = deadline - time.time() if deadline is not None else None
@@ -365,18 +537,13 @@ class AgentLoop:
             turn = self.turns_used
             t_llm = time.time()
             self.log("[turn {}/{}] -> model".format(turn, self.max_turns))
+            expected = self.meter.estimate(messages) if self.meter else None
             try:
-                result = self.provider.chat(
-                    model=self.model, messages=messages, tools=specs,
-                    temperature=self.temperature, max_tokens=self.max_tokens,
-                    extra_body=self.extra_body)
-            except KeyboardInterrupt:
-                self.write_checkpoint(task, "interrupted", messages)
-                raise
+                result = self._chat(
+                    messages=messages, tools=specs,
+                    temperature=self.temperature, max_tokens=self.max_tokens)
             except Exception as exc:
-                self.write_checkpoint(task, "provider_error", messages)
-                return finish("provider_error",
-                              "(provider failure: {})".format(exc))
+                return "provider_error", "(provider failure: {})".format(exc)
             llm_ms = (time.time() - t_llm) * 1000.0
             self._accumulate_usage(result.usage)
             model_used = getattr(result, "model_used", None) or self.model
@@ -384,21 +551,41 @@ class AgentLoop:
                 turn, self.max_turns, model_used, int(llm_ms)))
             self._emit({"type": "llm_done", "turn": turn,
                         "model": model_used, "duration_ms": int(llm_ms),
-                        "prompt_tokens": result.usage.get("prompt_tokens")})
+                        "prompt_tokens": result.usage.get("prompt_tokens"),
+                        "completion_tokens":
+                            result.usage.get("completion_tokens")})
+            if self.meter is not None:
+                for warning in self.meter.observe(
+                        expected, result.usage,
+                        getattr(result, "finish_reason", None)):
+                    self.log("  [context] WARNING: " + warning)
+                    self._emit({"type": "context_warning", "turn": turn,
+                                "message": warning, "num_ctx": self.num_ctx,
+                                "prompt_tokens":
+                                    result.usage.get("prompt_tokens")})
 
             assistant_msg = dict(result.raw_assistant_message)
             assistant_msg.setdefault("role", "assistant")
+            if not result.tool_calls and specs and self.text_tool_calls:
+                self._recover_text_calls(result, assistant_msg, specs, turn)
             messages.append(assistant_msg)
             self.write_checkpoint(task, "running", messages)
 
             content = (result.content or "").strip()
             if not result.tool_calls:
+                if content and self.text_completes:
+                    status = "completed"
+                    final_text = content
+                    break
                 # 도구 없이 완료하려면 content 에 task_complete 명시가 있어야 한다.
                 # 그 외에는 파일/도구 변경을 강제하기 위해 리마인더 후 계속 진행.
                 wants_complete = bool(re.search(r"\btask_complete\b", content, re.IGNORECASE))
                 if self._nudges < 4:
                     self._nudges += 1
-                    if not content:
+                    if self.text_completes:
+                        hint = ("Your last message was empty. Reply with your "
+                                "final answer as plain text.")
+                    elif not content:
                         hint = ("Your last message was empty. Either continue using the "
                                 "tools to actually modify files, or call the task_complete "
                                 "tool with a summary.")
@@ -408,11 +595,15 @@ class AgentLoop:
                                 "call the task_complete tool, or continue using tools to "
                                 "modify files and verify your work.")
                     else:
+                        work_tools = "/".join(
+                            n for n in ("write_file", "edit_file", "run_command")
+                            if self.allowed_tools is None
+                            or n in self.allowed_tools)
                         hint = ("You have produced analysis only and no actual file changes. "
                                 "If the task is truly done, call the task_complete tool with a "
-                                "summary. Otherwise, use the tools (write_file/edit_file/"
-                                "run_command) to actually modify files and verify your work "
-                                "before finishing.")
+                                "summary. Otherwise, use the tools ({}) to actually modify "
+                                "files and verify your work before finishing.".format(
+                                    work_tools))
                     messages.append({"role": "user", "content": hint})
                     self.log("  (no tool calls; nudging tools/task_complete)")
                     continue
@@ -422,16 +613,27 @@ class AgentLoop:
 
             self._nudges = 0
             completed_summary = None
+            stalled = False
             for call in result.tool_calls:
                 left = deadline - time.time() if deadline is not None else None
                 if left is not None and left <= 0:
                     status = "timeout"
                     break
                 sig = _tool_sig(call)
-                self._tool_sigs.append(sig)
                 call.arguments = _sanitize_tool_args(call.arguments)
                 preview_args = str(call.arguments)[:200]
-                outcome = execute_tool(self.tool_ctx, call)
+                if self.allowed_tools is not None \
+                        and call.name not in self.allowed_tools:
+                    # The model can name tools it was never offered; the scope
+                    # has to hold at execution time, not only in the tool list.
+                    outcome = ("ERROR: tool {!r} is not available to this agent. "
+                               "Available tools: {}".format(
+                                   call.name,
+                                   ", ".join(sorted(self.allowed_tools)) or "(none)"))
+                else:
+                    outcome = execute_tool(self.tool_ctx, call)
+                    if self.meter is not None:
+                        outcome = self.meter.fit_result(outcome)
                 self.tool_events += 1
                 ok = not outcome.startswith("ERROR")
                 self.log("  [{}] {}({}) -> {}".format(
@@ -455,30 +657,26 @@ class AgentLoop:
                 if call.name == "task_complete" and ok:
                     args = call.arguments if isinstance(call.arguments, dict) else {}
                     completed_summary = str(args.get("summary") or "(no summary given)")
+                if self._is_stalled(sig, outcome):
+                    stalled = True
             if status == "timeout":
+                close_dangling_tool_calls(messages, TIMEOUT_CALL_NOTE)
                 final_text = "(stopped: global timeout exceeded mid-tool)"
                 break
             if completed_summary is not None:
                 status = "completed"
                 final_text = completed_summary
                 break
-            n = len(self._tool_sigs)
-            if n >= TOOL_LOOP_STALL_THRESHOLD:
-                recent = self._tool_sigs[-TOOL_LOOP_STALL_THRESHOLD:]
-                if all(s == recent[0] for s in recent):
-                    before = set(changed_files(self.tool_ctx))
-                    self.log("  (tool-loop guard: {} identical calls detected)".format(
-                        TOOL_LOOP_STALL_THRESHOLD))
-                    after = set(changed_files(self.tool_ctx))
-                    if before == after:
-                        status = "tool_loop_stalled"
-                        final_text = ("(stopped: tool-loop stall detected - "
-                                      "identical tool call {}x with no state change)".format(
-                                          TOOL_LOOP_STALL_THRESHOLD))
-                        break
+            if stalled:
+                self.log("  (tool-loop guard: {} identical calls with no "
+                         "change)".format(TOOL_LOOP_STALL_THRESHOLD))
+                status = "tool_loop_stalled"
+                final_text = ("(stopped: tool-loop stall detected - "
+                              "identical tool call {}x with no state change)".format(
+                                  TOOL_LOOP_STALL_THRESHOLD))
+                break
 
-        return finish(status, final_text)
-
+        return status, final_text
 
 class RunResult:
     def __init__(self, status, final_text, turns_used, usage, tool_events,

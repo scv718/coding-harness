@@ -140,6 +140,7 @@ pre.panel{background:#0c0f14;border:1px solid var(--line);border-radius:8px;
         <option value="planner">planner</option>
         <option value="reviewer">reviewer</option>
         <option value="implementer">implementer</option>
+        <option value="writer">writer</option>
         <option value="chat">chat</option>
       </select></div>
     <div><label>Variant</label>
@@ -148,7 +149,7 @@ pre.panel{background:#0c0f14;border:1px solid var(--line);border-radius:8px;
   </div>
   <div class="row">
     <div><label>Primary model</label>
-      <input type="text" id="f_model" value="stealth/ox-alpha"></div>
+      <input type="text" id="f_model" value="__DEFAULT_MODEL__"></div>
     <div><label>Fallback models (comma)</label>
       <input type="text" id="f_fallbacks"></div>
   </div>
@@ -410,6 +411,8 @@ function renderConversation(box){
         addBlock(box,"agent","AGENT",m.content);}
     else if(m.role==="tool"){
       addBlock(box,"toolres","RESULT · "+(m.name||""),(m.content||"").slice(0,500));}
+    else if(m.role==="phase"){
+      addBlock(box,"instr","PHASE",m.content||"");}
   }
   if(!msgs.length)box.innerHTML='<div class="empty">waiting for activity…</div>';
   box.scrollTop=box.scrollHeight;
@@ -453,7 +456,11 @@ function lineToText(ev){
   if(ev.type==="tool_done")return "turn "+ev.turn+": "+ev.tool+"("+esc(ev.args_preview||"")+") -> "+(ev.ok?"ok":"ERROR");
   if(ev.type==="assistant_message")return "turn "+ev.turn+": AGENT: "+(ev.text||"").slice(0,200);
   if(ev.type==="compaction")return "[compact] summarized "+ev.summarized+", kept "+ev.kept;
+  if(ev.type==="context_warning")return "[context] WARNING: "+(ev.message||"");
+  if(ev.type==="tool_calls_recovered")return "turn "+ev.turn+": [recover] tool call(s) read from reply text: "+(ev.tools||[]).join(", ");
   if(ev.type==="user_instruction")return "[inbox] user instruction: "+(ev.preview||"");
+  if(ev.type==="phase_start")return "[phase] "+ev.phase+" started ("+(ev.model||"")+")";
+  if(ev.type==="phase_done")return "[phase] "+ev.phase+" "+ev.status+" in "+ev.turns+" turn(s)";
   return "["+(ev.type||"?")+"]";}
 let evSince=0;
 async function pollEvents(){

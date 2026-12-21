@@ -49,9 +49,24 @@ def _acquire_lock(lock_path, timeout=10.0):
                     continue
             except OSError:
                 pass
-            if time.time() >= deadline:
-                raise TimeoutError("run-index lock busy: {}".format(lock_path))
-            time.sleep(0.05)
+        except PermissionError:
+            # Windows reports this while another holder is still deleting
+            # the lock file; it is busy, not broken.
+            pass
+        if time.time() >= deadline:
+            raise TimeoutError("run-index lock busy: {}".format(lock_path))
+        time.sleep(0.05)
+
+
+def _release_lock(lock_path):
+    for _ in range(40):
+        try:
+            os.unlink(lock_path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            time.sleep(0.025)
 
 
 def append_event(index_path, event, timeout=10.0):
@@ -67,10 +82,7 @@ def append_event(index_path, event, timeout=10.0):
         with open(index_path, "a", encoding="utf-8") as fh:
             fh.write(line)
     finally:
-        try:
-            os.unlink(lock_path)
-        except OSError:
-            pass
+        _release_lock(lock_path)
     return record
 
 
