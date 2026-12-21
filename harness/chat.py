@@ -4,11 +4,13 @@ import json
 import os
 import time
 
+from .context import ContextMeter
+
 
 def run_chat(provider, *, model, system_prompt, input_fn=None, output_fn=None,
              checkpoint_path=None, extra_body=None, temperature=None,
              max_tokens=None, first_message=None, non_interactive=False,
-             event_sink=None):
+             event_sink=None, num_ctx=None):
     """Drive a conversation.
 
     first_message   - optional opening user turn (headless/UI one-shot mode)
@@ -29,6 +31,8 @@ def run_chat(provider, *, model, system_prompt, input_fn=None, output_fn=None,
                 pass
 
     history = [{"role": "system", "content": system_prompt}]
+    meter = ContextMeter(num_ctx, max_tokens) if num_ctx else None
+    options = {"num_ctx": int(num_ctx)} if num_ctx else {}
     usage = {}
     turns = 0
     queue = [str(first_message)] if first_message else []
@@ -78,9 +82,10 @@ def run_chat(provider, *, model, system_prompt, input_fn=None, output_fn=None,
                 break
             history.append({"role": "user", "content": text})
             started = time.time()
+            expected = meter.estimate(history) if meter else None
             result = provider.chat(
                 model=model, messages=history, temperature=temperature,
-                max_tokens=max_tokens, extra_body=extra_body)
+                max_tokens=max_tokens, extra_body=extra_body, **options)
             elapsed = time.time() - started
             for key, value in (result.usage or {}).items():
                 if isinstance(value, (int, float)):
@@ -95,6 +100,15 @@ def run_chat(provider, *, model, system_prompt, input_fn=None, output_fn=None,
                   "duration_ms": int(elapsed * 1000),
                   "prompt_tokens": (result.usage or {}).get("prompt_tokens")})
             emit({"type": "assistant_message", "turn": turns, "text": reply})
+            if meter is not None:
+                for warning in meter.observe(
+                        expected, result.usage or {},
+                        getattr(result, "finish_reason", None)):
+                    output_fn("[context] WARNING: " + warning)
+                    emit({"type": "context_warning", "turn": turns,
+                          "message": warning, "num_ctx": int(num_ctx),
+                          "prompt_tokens":
+                              (result.usage or {}).get("prompt_tokens")})
             save("running")
         save("completed")
         return {"status": "completed", "turns": turns,

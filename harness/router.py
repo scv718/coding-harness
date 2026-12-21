@@ -19,7 +19,8 @@ class ModelRouter:
 
     name = "model-router"
 
-    def __init__(self, provider, models, log=None, per_model_retries=1):
+    def __init__(self, provider, models, log=None, per_model_retries=1,
+                 cooldown=300.0):
         if not models:
             raise ProviderError("ModelRouter requires at least one model id")
         seen = set()
@@ -31,16 +32,27 @@ class ModelRouter:
         self.provider = provider
         self.log = log or (lambda msg: None)
         self.per_model_retries = max(1, int(per_model_retries))
+        self.cooldown = float(cooldown)
+        self._failed_at = {}
 
     @property
     def cfg(self):
         return self.provider.cfg
 
-    def chat(self, *, model=None, messages, tools=None, temperature=None,
-             max_tokens=None, extra_body=None):
-        candidates = [model] + [m for m in self.models if m != model] \
+    def _candidates(self, model):
+        """Preferred order, with recently failed models moved to the back so a
+        dead primary is not retried (and waited on) at every turn."""
+        ordered = [model] + [m for m in self.models if m != model] \
             if model else list(self.models)
-        candidates = [c for c in candidates if c]
+        ordered = [c for c in ordered if c]
+        now = time.time()
+        resting = [c for c in ordered
+                   if now - self._failed_at.get(c, float("-inf")) < self.cooldown]
+        return [c for c in ordered if c not in resting] + resting
+
+    def chat(self, *, model=None, messages, tools=None, temperature=None,
+             max_tokens=None, extra_body=None, **options):
+        candidates = self._candidates(model)
         attempts = []
         for index, candidate in enumerate(candidates):
             for retry in range(self.per_model_retries):
@@ -48,14 +60,16 @@ class ModelRouter:
                     result = self.provider.chat(
                         model=candidate, messages=messages, tools=tools,
                         temperature=temperature, max_tokens=max_tokens,
-                        extra_body=extra_body)
+                        extra_body=extra_body, **options)
                     try:
                         result.model_used = candidate
                     except AttributeError:
                         pass
+                    self._failed_at.pop(candidate, None)
                     return result
                 except Exception as exc:
                     attempts.append((candidate, exc))
+                    self._failed_at[candidate] = time.time()
                     last_index = index < len(candidates) - 1
                     will_fallback = last_index or retry < self.per_model_retries - 1
                     self.log("  [router] {} failed: {}{}".format(

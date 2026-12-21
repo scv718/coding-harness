@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import time
+from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -37,6 +38,7 @@ VARIANTS = {None, "low", "high", "max"}
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 WORKTREE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 MODEL_RE = re.compile(r"^[A-Za-z0-9._/:\-]{1,120}$")
+PHASE_CHECKPOINT_RE = re.compile(r"^checkpoint-([a-z]+)-(\d+)\.json$")
 TERMINAL_STATUSES = {"DONE", "FAILED", "TIMEOUT", "MAX_TURNS",
                      "INTERRUPTED", "CHANGES_REQUIRED"}
 
@@ -46,8 +48,17 @@ class ValidationError(ValueError):
 
 
 class Config:
-    def __init__(self, token, roots, runs_dir=None, allowed_models=None):
+    def __init__(self, token, roots, runs_dir=None, allowed_models=None,
+                 provider="openrouter", base_url=None, default_model=None,
+                 num_ctx=None, workspace=None):
         self.token = token
+        # Where the models live is the operator's choice at server start; a
+        # browser request can never point an agent at a different endpoint.
+        self.provider = provider
+        self.base_url = base_url
+        self.num_ctx = num_ctx
+        self.workspace = workspace
+        self.default_model = default_model
         self.roots = [os.path.normcase(os.path.realpath(r)) for r in roots]
         self.runs_dir = runs_dir or os.path.join(SCRIPT_DIR, "runs")
         self.index_path = os.path.join(self.runs_dir, "index.jsonl")
@@ -208,14 +219,21 @@ def validate_spawn(payload, cfg):
     argv = [
         sys.executable, AGENT_PY,
         "--workdir", workdir,
+        "--runs-dir", cfg.runs_dir,
         "--run-id", run_id,
         "--model", model,
         "--mode", mode,
-        "--provider", "openrouter",
+        "--provider", cfg.provider,
         "--policy", policy,
         "--max-turns", str(max_turns),
         "--timeout", str(timeout),
     ]
+    if cfg.base_url:
+        argv += ["--base-url", cfg.base_url]
+    if cfg.num_ctx:
+        argv += ["--num-ctx", str(cfg.num_ctx)]
+    if cfg.workspace:
+        argv += ["--workspace", cfg.workspace]
     if fallbacks:
         argv += ["--fallback-models", ",".join(fallbacks)]
     if variant:
@@ -264,20 +282,54 @@ def validate_spawn(payload, cfg):
     return argv, meta
 
 
+IS_WINDOWS = os.name == "nt"
+
+
+def _attached_to_console():
+    try:
+        import ctypes
+        slots = (ctypes.c_uint32 * 1)()
+        return ctypes.windll.kernel32.GetConsoleProcessList(slots, 1) > 0
+    except Exception:
+        return False
+
+
+def spawn_options():
+    """Start each agent in its own process group so it can be stopped as one."""
+    if not IS_WINDOWS:
+        return {"start_new_session": True}
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP
+    # Ctrl+Break only reaches processes on the sender's console, so an agent
+    # must share ours to be stopped gracefully. Without a console of our own
+    # the agent would open a visible one; hide it and accept a forced stop.
+    if not _attached_to_console():
+        flags |= subprocess.CREATE_NO_WINDOW
+    return {"creationflags": flags}
+
+
 def stop_process(proc, grace=8.0):
-    """CTRL_BREAK first (lets agent.py checkpoint), then force-kill the tree."""
+    """Ask first (lets agent.py checkpoint), then force-kill the tree."""
     if proc.poll() is not None:
         return True
     try:
-        proc.send_signal(signal.CTRL_BREAK_EVENT)
+        if IS_WINDOWS:
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            os.killpg(proc.pid, signal.SIGTERM)
     except Exception:
         pass
     deadline = time.time() + grace
     while time.time() < deadline and proc.poll() is None:
         time.sleep(0.15)
     if proc.poll() is None:
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                       capture_output=True)
+        try:
+            if IS_WINDOWS:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True)
+            else:
+                os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -332,7 +384,11 @@ def make_handler(cfg):
             return True
 
         def _run_path_parts(self, path):
-            return [p for p in path.split("/") if p]
+            parts = [p for p in path.split("/") if p]
+            # parts[2] names a run directory; never let it walk elsewhere.
+            if len(parts) >= 3 and not NAME_RE.match(parts[2]):
+                raise ValidationError("bad run id")
+            return parts
 
         def _read_session_json(self, rid, name):
             path = os.path.join(cfg.runs_dir, rid, name)
@@ -505,10 +561,32 @@ def make_handler(cfg):
                 if isinstance(data, dict):
                     data = {"messages": data.get("messages", [])}
             if data is None:
+                data = self._pipeline_messages(run_id)
+            if data is None:
                 return self._send_json({"error": "no transcript yet"}, 404)
             if isinstance(data, list):
                 return self._send_json({"messages": data})
             self._send_json(data)
+
+        def _pipeline_messages(self, run_id):
+            """A running pipeline has one checkpoint per phase and no
+            transcript yet; stitch the phases together in order."""
+            run_dir = os.path.join(cfg.runs_dir, run_id)
+            found = []
+            try:
+                for name in os.listdir(run_dir):
+                    match = PHASE_CHECKPOINT_RE.match(name)
+                    if match:
+                        found.append((int(match.group(2)), match.group(1), name))
+            except OSError:
+                return None
+            messages = []
+            for _, role, name in sorted(found):
+                state = self._load_session_json(run_id, name)
+                if isinstance(state, dict):
+                    messages.append({"role": "phase", "content": role})
+                    messages.extend(state.get("messages", []))
+            return {"messages": messages} if messages else None
 
         def _api_diff(self, rid):
             view = fold(cfg.index_path).get(rid)
@@ -548,12 +626,10 @@ def make_handler(cfg):
             os.makedirs(run_dir, exist_ok=True)
             log_path = os.path.join(run_dir, "console.log")
             log_fh = open(log_path, "ab")
-            flags = (subprocess.CREATE_NO_WINDOW |
-                     subprocess.CREATE_NEW_PROCESS_GROUP)
             proc = subprocess.Popen(
                 argv, cwd=SCRIPT_DIR, stdout=log_fh,
                 stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                creationflags=flags)
+                **spawn_options())
             with open(os.path.join(run_dir, "launch.json"), "w",
                       encoding="utf-8") as fh:
                 json.dump({"argv": argv, "run_id": run_id,
@@ -666,7 +742,9 @@ def make_handler(cfg):
             ui_path = os.path.join(SCRIPT_DIR, "ui.html")
             try:
                 with open(ui_path, "r", encoding="utf-8") as fh:
-                    html = fh.read().replace("__TOKEN__", cfg.token)
+                    html = fh.read().replace("__TOKEN__", cfg.token).replace(
+                        "__DEFAULT_MODEL__",
+                        html_escape(cfg.default_model or "stealth/ox-alpha"))
             except OSError:
                 return self._send_json({"error": "ui.html missing"}, 500)
             body = html.encode("utf-8")
@@ -694,8 +772,25 @@ def main(argv=None):
                         help="directory agents may work in (repeatable)")
     parser.add_argument("--allowed-models", default="",
                         help="optional comma-separated model whitelist")
+    parser.add_argument("--provider", default="openrouter",
+                        choices=["openrouter", "custom", "ollama"],
+                        help="model provider every session uses")
+    parser.add_argument("--num-ctx", type=int, default=None,
+                        help="context length in tokens of the models served "
+                             "(passed to every session)")
+    parser.add_argument("--workspace", default=None,
+                        help="workspace TOML of extra repositories every "
+                             "session can read (see agent.py --workspace)")
+    parser.add_argument("--base-url", default=None,
+                        help="[custom] OpenAI-compatible base URL "
+                             "(or CUSTOM_BASE_URL)")
+    parser.add_argument("--default-model", default=None,
+                        help="model id pre-filled in the New Session form")
     parser.add_argument("--token", default=None,
                         help="reuse a specific session token")
+    parser.add_argument("--runs-dir", default=None,
+                        help="where run records are kept (default: runs/ "
+                             "next to this script)")
     args = parser.parse_args(argv)
 
     if not args.host.startswith("127.") and args.host != "localhost":
@@ -705,7 +800,14 @@ def main(argv=None):
     token = args.token or secrets.token_urlsafe(24)
     cfg = Config(token=token, roots=args.allow_root,
                  allowed_models=[m for m in args.allowed_models.split(",")
-                                 if m.strip()] or None)
+                                 if m.strip()] or None,
+                 provider=args.provider, base_url=args.base_url,
+                 num_ctx=args.num_ctx,
+                 workspace=(os.path.abspath(args.workspace)
+                            if args.workspace else None),
+                 default_model=args.default_model,
+                 runs_dir=(os.path.abspath(args.runs_dir)
+                           if args.runs_dir else None))
 
     server = HarnessServer((args.host, args.port), make_handler(cfg), cfg)
     print("[harness-ui] listening on http://{}:{}/?token={}".format(

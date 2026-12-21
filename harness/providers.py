@@ -6,6 +6,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 
 class ProviderError(Exception):
@@ -70,8 +71,45 @@ def openrouter_config(api_key=None, request_timeout=240.0, max_retries=6):
     )
 
 
+def custom_config(api_key=None, base_url=None, request_timeout=240.0,
+                  max_retries=6):
+    """Any OpenAI-compatible endpoint (Ollama, vLLM, LiteLLM, an in-house
+    gateway). The key is optional: local servers usually need none."""
+    url = base_url or os.environ.get("CUSTOM_BASE_URL") or ""
+    if not url:
+        raise ProviderError(
+            "custom provider needs a base URL. Pass --base-url or set "
+            "CUSTOM_BASE_URL (for example http://localhost:11434/v1).")
+    return ProviderConfig(
+        base_url=url,
+        api_key=api_key or os.environ.get("CUSTOM_API_KEY") or "",
+        request_timeout=request_timeout,
+        max_retries=max_retries,
+    )
+
+
+def ollama_config(api_key=None, base_url=None, request_timeout=240.0,
+                  max_retries=6):
+    """An Ollama server reached through its own /api/chat route."""
+    url = (base_url or os.environ.get("OLLAMA_HOST")
+           or "http://localhost:11434").strip().rstrip("/")
+    if "://" not in url:
+        url = "http://" + url
+    for suffix in ("/v1", "/api"):
+        if url.endswith(suffix):
+            url = url[:-len(suffix)]
+    return ProviderConfig(
+        base_url=url,
+        api_key=api_key or os.environ.get("OLLAMA_API_KEY") or "",
+        request_timeout=request_timeout,
+        max_retries=max_retries,
+    )
+
+
 PROVIDER_FACTORIES = {
     "openrouter": openrouter_config,
+    "custom": custom_config,
+    "ollama": ollama_config,
 }
 
 
@@ -84,7 +122,11 @@ def build_provider(name, **overrides):
                 name, ", ".join(sorted(PROVIDER_FACTORIES))))
     kwargs = {k: v for k, v in overrides.items()
               if k in ("api_key", "request_timeout", "max_retries")}
+    if name in ("custom", "ollama"):
+        kwargs["base_url"] = overrides.get("base_url")
     cfg = factory(**kwargs)
+    if name == "ollama":
+        return OllamaProvider(cfg)
     if overrides.get("base_url"):
         cfg.base_url = overrides["base_url"].rstrip("/")
     return OpenAICompatProvider(cfg)
@@ -94,12 +136,15 @@ class OpenAICompatProvider:
     """POSTs OpenAI chat-completions payloads; retries 429/5xx/network errors."""
 
     name = "openai-compatible"
+    endpoint = "/chat/completions"
 
     def __init__(self, config):
         self.cfg = config
 
     def chat(self, *, model, messages, tools=None, temperature=None,
-             max_tokens=None, extra_body=None):
+             max_tokens=None, extra_body=None, num_ctx=None):
+        # num_ctx is accepted for a uniform interface; this API has no
+        # per-request context length.
         payload = {"model": model, "messages": messages}
         if temperature is not None:
             payload["temperature"] = temperature
@@ -128,6 +173,8 @@ class OpenAICompatProvider:
                 delay = exc.retry_after or min(
                     self.cfg.backoff_max,
                     self.cfg.backoff_initial * (2 ** (attempt - 1)))
+                # A long Retry-After must not outlive the run's own budget.
+                delay = min(delay, self.cfg.backoff_max * 2)
                 delay *= 0.5 + random.random()
                 print("[provider] HTTP {}; retrying in {:.1f}s "
                       "({}/{})".format(exc.status, delay, attempt,
@@ -136,13 +183,12 @@ class OpenAICompatProvider:
                 time.sleep(delay)
 
     def _post(self, body):
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": "Bearer " + self.cfg.api_key,
-        }
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.api_key:
+            headers["Authorization"] = "Bearer " + self.cfg.api_key
         headers.update(self.cfg.extra_headers)
         req = urllib.request.Request(
-            self.cfg.base_url + "/chat/completions", data=body,
+            self.cfg.base_url + self.endpoint, data=body,
             headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=self.cfg.request_timeout) as resp:
@@ -212,6 +258,119 @@ class OpenAICompatProvider:
             content=msg.get("content"),
             tool_calls=tool_calls,
             finish_reason=choice.get("finish_reason"),
+            usage=usage,
+            raw_assistant_message=raw_msg,
+        )
+
+
+def _parse_arguments(raw_args):
+    """Tool-call arguments as a dict; (dict, parse_error)."""
+    if isinstance(raw_args, dict):
+        return raw_args, False
+    if raw_args is None:
+        return {}, False
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args) if raw_args.strip() else {}
+        except json.JSONDecodeError:
+            return {}, True
+        return (parsed, False) if isinstance(parsed, dict) else ({}, True)
+    return {}, True
+
+
+class OllamaProvider(OpenAICompatProvider):
+    """Ollama's native chat route.
+
+    Unlike its OpenAI-compatible route it takes the context length with each
+    request (options.num_ctx) and reports how many prompt tokens the model
+    actually read. Conversations stay in the OpenAI message shape inside the
+    harness and are translated on the way in and out."""
+
+    name = "ollama"
+    endpoint = "/api/chat"
+
+    def chat(self, *, model, messages, tools=None, temperature=None,
+             max_tokens=None, extra_body=None, num_ctx=None):
+        options = {}
+        if num_ctx:
+            options["num_ctx"] = int(num_ctx)
+        if temperature is not None:
+            options["temperature"] = temperature
+        if max_tokens:
+            options["num_predict"] = int(max_tokens)
+        payload = {"model": model, "stream": False,
+                   "messages": [self._to_native(m) for m in messages]}
+        if tools:
+            payload["tools"] = [
+                {"type": "function", "function": spec} for spec in tools]
+        for key, value in (extra_body or {}).items():
+            if key == "options" and isinstance(value, dict):
+                options.update(value)
+            elif key == "reasoning":
+                effort = value.get("effort") if isinstance(value, dict) else None
+                if effort:
+                    payload.setdefault("think", effort)
+            else:
+                payload[key] = value
+        if options:
+            payload["options"] = options
+        return self._parse(self._post_with_retry(payload))
+
+    @staticmethod
+    def _to_native(message):
+        role = message.get("role")
+        content = message.get("content")
+        out = {"role": role,
+               "content": content if isinstance(content, str)
+               else ("" if content is None else str(content))}
+        if role == "assistant" and message.get("tool_calls"):
+            out["tool_calls"] = [
+                {"function": {
+                    "name": (tc.get("function") or {}).get("name") or "",
+                    "arguments": _parse_arguments(
+                        (tc.get("function") or {}).get("arguments"))[0]}}
+                for tc in message["tool_calls"]]
+        elif role == "tool":
+            out["tool_name"] = message.get("name") or ""
+        return out
+
+    @staticmethod
+    def _parse(data):
+        if isinstance(data, dict) and data.get("error"):
+            raise ProviderError("ollama: {}".format(str(data["error"])[:500]))
+        msg = data.get("message") if isinstance(data, dict) else None
+        if not isinstance(msg, dict):
+            raise ProviderError(
+                "ollama returned no message: {}".format(json.dumps(data)[:500]))
+        tool_calls = []
+        stored_calls = []
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            args, parse_error = _parse_arguments(fn.get("arguments"))
+            # The native route gives calls no id; the transcript needs one to
+            # pair each call with its result.
+            call_id = tc.get("id") or "call_" + uuid.uuid4().hex[:12]
+            name = fn.get("name") or ""
+            tool_calls.append(ToolCall(call_id, name, args, parse_error))
+            stored_calls.append({
+                "id": call_id, "type": "function",
+                "function": {"name": name,
+                             "arguments": json.dumps(args, ensure_ascii=False)}})
+        usage = {}
+        for key, source in (("prompt_tokens", "prompt_eval_count"),
+                            ("completion_tokens", "eval_count")):
+            if isinstance(data.get(source), (int, float)):
+                usage[key] = data[source]
+        if usage:
+            usage["total_tokens"] = sum(usage.values())
+        content = msg.get("content") or ""
+        raw_msg = {"role": "assistant", "content": content}
+        if stored_calls:
+            raw_msg["tool_calls"] = stored_calls
+        return ChatResult(
+            content=content,
+            tool_calls=tool_calls,
+            finish_reason=data.get("done_reason"),
             usage=usage,
             raw_assistant_message=raw_msg,
         )

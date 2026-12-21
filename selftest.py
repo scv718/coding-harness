@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """Offline self-test: drives the real agent loop and tools with a scripted
 fake model against a throwaway git repo. No network, no API key needed."""
 import json
@@ -11,11 +11,18 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 from harness.loop import AgentLoop
 from harness.pipeline import run_pipeline
 from harness.policy import CommandPolicy
 from harness.profile import Profile
-from harness.providers import ChatResult, ProviderError, ToolCall
+from harness.providers import (ChatResult, ProviderError, ToolCall,
+                               build_provider)
 from harness.router import ModelRouter
 from harness.sandbox import Sandbox, SandboxViolation
 from harness.tools import ToolContext, dispatch_tool, get_tool_specs
@@ -192,7 +199,8 @@ def scenario_sandbox_escape(base):
         provider = FakeProvider([
             assistant(tool_calls=[call("read_file",
                                        {"path": "../outside.txt"}, "e1")]),
-            assistant(content="done"),
+            assistant(tool_calls=[call("task_complete",
+                                       {"summary": "done"}, "e2")]),
         ])
         loop = AgentLoop(provider, "fake/model", ToolContext(sandbox),
                          max_turns=5, quiet=True)
@@ -282,13 +290,18 @@ def scenario_model_fallback(base):
                 if model == "bad/model":
                     from harness.providers import ProviderError
                     raise ProviderError("HTTP 503: upstream down")
-                return assistant(content="fallback worked")
+                if len(self.models_seen) < 3:
+                    return assistant(tool_calls=[call(
+                        "read_file", {"path": "app.py"}, "f1")])
+                return assistant(tool_calls=[call(
+                    "task_complete", {"summary": "fallback worked"}, "f2")])
 
         fake = FlakyProvider()
         router = ModelRouter(fake, ["bad/model", "good/model"], log=lambda m: None)
         result = AgentLoop(router, "bad/model", ctx, max_turns=5,
                            total_timeout=60, quiet=True).run("say hi")
-        report(name, result.success and fake.models_seen == ["bad/model", "good/model"],
+        report(name, result.success and fake.models_seen ==
+               ["bad/model", "good/model", "good/model"],
                "seen={}".format(fake.models_seen))
         return True
     except Exception as exc:
@@ -427,6 +440,11 @@ def scenario_policy(base):
             out5 = dispatch_tool(ctx3, "run_command",
                                  {"command": "pip install requests"})
         report("  interactive mode without console denies", out5.startswith("ERROR"))
+
+        out6 = dispatch_tool(ctx, "run_command",
+                             {"command": "rm -rf ../elsewhere"})
+        report("  delete aimed above the working directory denied",
+               out6.startswith("ERROR: command denied"), out6[:70])
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -524,6 +542,13 @@ def scenario_workspace(base):
                and denied.startswith("ERROR") and "read-only" in denied
                and unknown.startswith("ERROR"),
                "{} | {}".format(denied[:60], unknown[:40]))
+        as_folder = dispatch_tool(ctx, "read_file", {"path": "sdk/hidden.py"})
+        write_as_folder = dispatch_tool(
+            ctx, "write_file", {"path": "sdk/new.py", "content": "x"})
+        report("  a repo addressed as a folder resolves, with its access rule",
+               "NEEDLE" in as_folder and "read-only" in write_as_folder
+               and not os.path.exists(os.path.join(primary, "sdk")),
+               write_as_folder[:60])
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -575,9 +600,10 @@ def scenario_pipeline(base):
         ])
         role_models = {"planner": "m-plan", "implementer": "m-impl",
                        "reviewer": "m-rev"}
+        events = []
         outcome = run_pipeline(provider, role_models, ctx, "fix the bug",
                                max_turns=10, total_timeout=180, quiet=True,
-                               review_rounds=1)
+                               review_rounds=1, event_sink=events.append)
         roles = [p.role for p in outcome.phases]
         models = {p.role: p.model_label for p in outcome.phases}
         report(name, outcome.success and roles == ["planner", "implementer", "reviewer"]
@@ -595,6 +621,12 @@ def scenario_pipeline(base):
         report("  reviewer received diff/test evidence", reviewer_saw_diff)
         fixed = open(os.path.join(repo, "app.py"), encoding="utf-8").read()
         report("  implementer actually fixed the file", "return a + b" in fixed)
+        report("  each phase reports to the run log and transcript",
+               {e.get("phase") for e in events} ==
+               {"planner", "implementer", "reviewer"}
+               and [m["content"].split()[0] for m in outcome.transcript
+                    if m.get("role") == "phase"] ==
+               ["planner", "implementer", "reviewer"])
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -886,12 +918,11 @@ def scenario_ui_validation(base):
 
 
 def scenario_stop_graceful(base):
-    name = "ui server: graceful CTRL_BREAK then force path"
+    name = "ui server: graceful stop then force path"
     try:
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP
         p = subprocess.Popen([sys.executable, "-c",
                               "import time;time.sleep(60)"],
-                             creationflags=flags)
+                             **ui_server.spawn_options())
         started = time.time()
         stopped = ui_server.stop_process(p, grace=6)
         elapsed = time.time() - started
@@ -900,7 +931,7 @@ def scenario_stop_graceful(base):
 
         p2 = subprocess.Popen([sys.executable, "-c",
                                "import time;time.sleep(60)"],
-                              creationflags=flags)
+                              **ui_server.spawn_options())
         p2.terminate()
         report("  already-exited process handled",
                ui_server.stop_process(p2) is True)
@@ -1015,7 +1046,7 @@ def scenario_host_message_validation(base):
 
 
 def scenario_plain_text_completion(base):
-    name = "plain-text only + nudge exhausted -> analysis_only (鍮꾩꽦怨?"
+    name = "plain-text only + nudge exhausted -> analysis_only (비성공)"
     try:
         repo = make_sample_repo(base)
         sandbox = Sandbox(repo)
@@ -1033,19 +1064,19 @@ def scenario_plain_text_completion(base):
 
 
 def scenario_analysis_only_fresh(base):
-    name = "analysis_only ?댄썑 ?ъ떆?꾨뒗 fresh session?쇰줈 ?쒖옉"
+    name = "analysis_only 이후 재시도는 fresh session으로 시작"
     try:
         repo = make_sample_repo(base)
         sandbox = Sandbox(repo)
-        # 1) text-only 5????analysis_only (鍮꾩꽦怨?
+        # 1) text-only 5회 → analysis_only (비성공)
         provider = FakeProvider([assistant(content="no changes needed")] * 5)
         loop = AgentLoop(provider, "fake/model", ToolContext(sandbox),
                          max_turns=5, quiet=True)
         r1 = loop.run("implement")
         if r1.success or r1.status != "analysis_only":
-            report(name, False, "1李④? analysis_only ?꾨땲?덉쓬: status={}".format(r1.status))
+            report(name, False, "1차가 analysis_only 아니었음: status={}".format(r1.status))
             return False
-        # 2) ?ㅼ젣 task_complete ?꾧뎄 ?몄텧 ??completed, ?뺤긽 醫낅즺 (fresh ?몄뀡 ?ш컻 ?쒕굹由ъ삤)
+        # 2) 실제 task_complete 도구 호출 → completed, 정상 종료 (fresh 세션 재개 시나리오)
         provider2 = FakeProvider([
             assistant(tool_calls=[call("task_complete", {"summary": "done"}, "z1")]),
         ])
@@ -1061,7 +1092,7 @@ def scenario_analysis_only_fresh(base):
 
 
 def scenario_analysis_only_tool_then_completed(base):
-    name = "read/edit/task_complete ?꾧뎄 ?ъ슜 ??completed (analysis_only ?꾨떂)"
+    name = "read/edit/task_complete 도구 사용 → completed (analysis_only 아님)"
     try:
         repo = make_sample_repo(base)
         sandbox = Sandbox(repo)
@@ -1081,11 +1112,11 @@ def scenario_analysis_only_tool_then_completed(base):
 
 
 def scenario_tool_loop_stalled(base):
-    name = "?숈씪 tool 諛섎났(3?? & 蹂寃??놁쓬 ??TOOL_LOOP_STALLED"
+    name = "동일 tool 반복(3회) & 변경 없음 → TOOL_LOOP_STALLED"
     try:
         repo = make_sample_repo(base)
         sandbox = Sandbox(repo)
-        # read_file ?숈씪 ?몄옄 3??諛섎났?섍퀬 ?꾨Т寃껊룄 蹂寃쏀븯吏 ?딆쓬
+        # read_file 동일 인자 3회 반복하고 아무것도 변경하지 않음
         provider = FakeProvider([
             assistant(tool_calls=[call("read_file", {"path": "b.txt"}, "t1")]),
             assistant(tool_calls=[call("read_file", {"path": "b.txt"}, "t2")]),
@@ -1096,6 +1127,421 @@ def scenario_tool_loop_stalled(base):
         result = loop.run("keep reading")
         report(name, (not result.success) and result.status == "tool_loop_stalled",
                "status={} success={}".format(result.status, result.success))
+
+        # 같은 명령이라도 호출할 때마다 작업 폴더가 바뀌면 멈춘 것이 아니다
+        grow = {"command": "echo x>>grow.txt"}
+        provider2 = FakeProvider(
+            [assistant(tool_calls=[call("run_command", grow, "g{}".format(i))])
+             for i in range(3)] +
+            [assistant(tool_calls=[call("task_complete", {"summary": "ok"}, "g9")])])
+        r2 = AgentLoop(provider2, "fake/model", ToolContext(sandbox),
+                       max_turns=6, quiet=True).run("append three times")
+        report("  repeated call that changes the tree is not a stall",
+               r2.success, "status={}".format(r2.status))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_tool_scope(base):
+    name = "tool scope: read-only agent cannot write; plain-text answer completes"
+    try:
+        repo = make_sample_repo(base)
+        spec = get_spec("planner")
+        provider = FakeProvider([
+            assistant(tool_calls=[call("write_file",
+                                       {"path": "sneaky.txt", "content": "x"}, "s1")]),
+            assistant(content="PLAN: nothing to change"),
+        ])
+        loop = AgentLoop(provider, "fake/model", ToolContext(Sandbox(repo)),
+                         system_prompt=spec.system_prompt,
+                         allowed_tools=spec.allowed_tools,
+                         completion_policy=spec.completion,
+                         max_turns=4, quiet=True)
+        result = loop.run("plan it")
+        refused = any(m.get("role") == "tool"
+                      and "not available to this agent" in m.get("content", "")
+                      for m in provider.chat_calls[-1])
+        report(name, result.success and refused
+               and result.final_text.startswith("PLAN")
+               and not os.path.exists(os.path.join(repo, "sneaky.txt")),
+               "status={} refused={}".format(result.status, refused))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_text_preservation(base):
+    name = "edit_file keeps the file's encoding and line endings"
+    try:
+        repo = make_sample_repo(base)
+        ctx = ToolContext(Sandbox(repo))
+        original = "# 한글 주석\r\nvalue = 1\r\nprint(value)\r\n".encode("cp949")
+        target = os.path.join(repo, "legacy.py")
+        with open(target, "wb") as fh:
+            fh.write(original)
+        out = dispatch_tool(ctx, "edit_file",
+                            {"path": "legacy.py",
+                             "old_string": "value = 1\nprint(value)",
+                             "new_string": "value = 2\nprint(value)"})
+        with open(target, "rb") as fh:
+            after = fh.read()
+        report(name, out.startswith("edited")
+               and after == original.replace(b"value = 1", b"value = 2"),
+               out[:60])
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_resume_dangling_call(base):
+    name = "resume: tool call an interrupted run left unanswered is closed"
+    try:
+        repo = make_sample_repo(base)
+        cut = assistant(tool_calls=[call("read_file", {"path": "app.py"}, "d1")])
+        state = {"task": "fix", "turns_used": 1,
+                 "messages": [{"role": "system", "content": "s"},
+                              {"role": "user", "content": "fix"},
+                              cut.raw_assistant_message]}
+        provider = FakeProvider([
+            assistant(tool_calls=[call("task_complete", {"summary": "ok"}, "d2")])])
+        result = AgentLoop(provider, "fake/model", ToolContext(Sandbox(repo)),
+                           max_turns=3, quiet=True).run("fix", resume_state=state)
+        last_sent = provider.chat_calls[0][-1]
+        report(name, result.success and last_sent.get("role") == "tool"
+               and last_sent.get("tool_call_id") == "d1")
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_custom_provider(base):
+    name = "custom provider: OpenAI-compatible endpoint, no API key"
+    try:
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from unittest import mock
+        seen = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                seen["path"] = self.path
+                seen["auth"] = self.headers.get("Authorization")
+                seen["model"] = json.loads(self.rfile.read(length)).get("model")
+                body = json.dumps({"choices": [{"message": {
+                    "role": "assistant", "content": "pong"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"}):
+                os.environ.pop("CUSTOM_API_KEY", None)
+                provider = build_provider(
+                    "custom", max_retries=0,
+                    base_url="http://127.0.0.1:{}/v1".format(server.server_port))
+                result = provider.chat(
+                    model="local-model",
+                    messages=[{"role": "user", "content": "ping"}])
+        finally:
+            server.shutdown()
+            server.server_close()
+        report(name, result.content == "pong" and seen.get("auth") is None
+               and seen.get("path") == "/v1/chat/completions"
+               and seen.get("model") == "local-model", "seen={}".format(seen))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_command_timeout(base):
+    name = "run_command: a timeout also stops what the shell started"
+    try:
+        repo = make_sample_repo(base)
+        started = time.time()
+        out = dispatch_tool(ToolContext(Sandbox(repo)), "run_command", {
+            "command": '"{}" -c "import time; time.sleep(30)"'.format(sys.executable),
+            "timeout_sec": 2})
+        elapsed = time.time() - started
+        report(name, out.startswith("exit_code: TIMEOUT") and elapsed < 15,
+               "returned after {:.1f}s".format(elapsed))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def ollama_reply(content="", calls=(), prompt=120, output=20, reason="stop"):
+    message = {"role": "assistant", "content": content}
+    if calls:
+        message["tool_calls"] = [
+            {"function": {"name": name, "arguments": arguments}}
+            for name, arguments in calls]
+    return {"model": "fake", "message": message, "done": True,
+            "done_reason": reason, "prompt_eval_count": prompt,
+            "eval_count": output}
+
+
+class FakeOllama:
+    """Scripted stand-in for an Ollama server's /api/chat route. A reply may
+    be a callable taking the request, e.g. to report a prompt size."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.requests = []
+
+    def answer(self, request):
+        system = request["messages"][0].get("content") or ""
+        if system.startswith("You compress"):
+            return ollama_reply("GOAL: write the report\nNEXT STEPS: finish")
+        reply = self.replies.pop(0)
+        return reply(request) if callable(reply) else reply
+
+    def __enter__(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from unittest import mock
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                request = json.loads(self.rfile.read(length))
+                request["_path"] = self.path
+                fake.requests.append(request)
+                body = json.dumps(fake.answer(request)).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt, *args):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:{}".format(self.server.server_port)
+        self._env = mock.patch.dict(os.environ, {"NO_PROXY": "127.0.0.1"})
+        self._env.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._env.stop()
+        self.server.shutdown()
+        self.server.server_close()
+
+    def provider(self):
+        return build_provider("ollama", base_url=self.url, max_retries=0)
+
+
+def scenario_ollama_provider(base):
+    name = "ollama provider: native route, num_ctx with each request, usage"
+    try:
+        repo = make_sample_repo(base)
+        events = []
+        with FakeOllama([
+            ollama_reply(calls=[("read_file", {"path": "app.py"})],
+                         prompt=300, output=20),
+            ollama_reply(calls=[("task_complete", {"summary": "read it"})],
+                         prompt=2040, output=20),
+        ]) as fake:
+            loop = AgentLoop(fake.provider(), "gemma-test",
+                             ToolContext(Sandbox(repo)), max_turns=5,
+                             total_timeout=60, quiet=True, temperature=0.2,
+                             num_ctx=2048, event_sink=events.append)
+            result = loop.run("read app.py")
+        first, second = fake.requests[0], fake.requests[1]
+        sent = (first["_path"] == "/api/chat" and first["stream"] is False
+                and first["options"] == {"num_ctx": 2048, "temperature": 0.2}
+                and first["tools"][0]["type"] == "function")
+        report(name, result.success and sent
+               and result.usage.get("prompt_tokens") == 2340
+               and result.usage.get("completion_tokens") == 40,
+               "status={} options={} usage={}".format(
+                   result.status, first.get("options"), result.usage))
+        replayed = second["messages"][-2:]
+        report("  history goes back in the native shape",
+               replayed[0]["tool_calls"][0]["function"]["arguments"]
+               == {"path": "app.py"}
+               and replayed[1].get("tool_name") == "read_file"
+               and "tool_call_id" not in replayed[1])
+        warned = [e for e in events if e.get("type") == "context_warning"]
+        report("  a prompt that fills num_ctx is reported",
+               len(warned) == 1 and "full" in warned[0]["message"],
+               "{}".format([e["message"] for e in warned]))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_num_ctx_compaction(base):
+    name = "num_ctx: compaction and tool output follow the context length"
+    try:
+        from harness.context import estimate_tokens
+
+        def counted(calls):
+            def reply(request):
+                size = estimate_tokens(json.dumps(
+                    [request["messages"], request.get("tools")],
+                    ensure_ascii=False))
+                return ollama_reply(calls=calls, prompt=size)
+            return reply
+
+        def run(**options):
+            repo = make_sample_repo(base)
+            with open(os.path.join(repo, "notes.md"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("회의 내용을 정리한 문장입니다.\n" * 200)
+            reads = [counted([("read_file", {"path": "notes.md",
+                                             "offset": offset})])
+                     for offset in (1, 61, 121)]
+            with FakeOllama(reads + [counted(
+                    [("task_complete", {"summary": "done"})])]) as fake:
+                loop = AgentLoop(fake.provider(), "gemma-test",
+                                 ToolContext(Sandbox(repo)), max_turns=6,
+                                 total_timeout=60, quiet=True, **options)
+                result = loop.run("notes.md를 읽고 요약해 주세요")
+            return result, loop
+
+        result, loop = run(num_ctx=4096)
+        results = [str(m.get("content")) for m in loop.messages
+                   if m.get("role") == "tool"]
+        report(name, result.success and result.compactions >= 1
+               and loop.messages[1]["content"].startswith("notes.md")
+               and any("cut to fit" in r for r in results),
+               "status={} compactions={}".format(
+                   result.status, result.compactions))
+        explicit, _ = run(num_ctx=4096, compact_chars=240000)
+        report("  an explicit compact_chars takes precedence",
+               explicit.success and explicit.compactions == 0,
+               "compactions={}".format(explicit.compactions))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_text_tool_calls(base):
+    name = "tool calls written as reply text are read and run"
+    try:
+        repo = make_sample_repo(base)
+        events = []
+        with FakeOllama([
+            ollama_reply('먼저 파일을 읽겠습니다.\n```json\n{"name": "read_file", '
+                         '"arguments": {"path": "app.py"}}\n```'),
+            ollama_reply('<tool_call>{"name": "edit_file", "arguments": '
+                         '{"path": "app.py", "old_string": "a - b  # BUG", '
+                         '"new_string": "a + b"}}</tool_call>'),
+            ollama_reply('```json\n{"name": "format_disk", "arguments": {}}\n```'),
+            ollama_reply('```json\n{"name": "read_file", "arguments": '
+                         '{"path": "app.py", "offset": "one"}}\n```'),
+            ollama_reply("<start_function_call>call:task_complete{summary:"
+                         "<escape>fixed add<escape>}<end_function_call>"),
+        ]) as fake:
+            loop = AgentLoop(fake.provider(), "gemma-test",
+                             ToolContext(Sandbox(repo)), max_turns=8,
+                             total_timeout=60, quiet=True,
+                             event_sink=events.append)
+            result = loop.run("fix add()")
+        with open(os.path.join(repo, "app.py"), encoding="utf-8") as fh:
+            fixed = "a + b" in fh.read()
+        recovered = [e for e in events if e.get("type") == "tool_calls_recovered"]
+        report(name, result.success and fixed
+               and [e["formats"] for e in recovered]
+               == [["fenced_json"], ["tag"], ["gemma"]],
+               "status={} recovered={}".format(
+                   result.status, [e["formats"] for e in recovered]))
+        report("  an unknown tool or arguments off the schema stay text",
+               result.tool_events == 3,
+               "tool_events={}".format(result.tool_events))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_writer_spec(base):
+    name = "writer agent: drafts into the output folder, reviews, then finishes"
+    try:
+        import contextlib
+        import io
+        import agent as agent_cli
+        from harness import profile as profile_mod
+        repo = make_sample_repo(base)
+        style = os.path.join(base, "style-guide")
+        os.makedirs(os.path.join(style, "references"))
+        with open(os.path.join(style, "references", "ko.md"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("# 한국어\n")
+        with open(os.path.join(style, "SKILL.md"), "w", encoding="utf-8") as fh:
+            fh.write("---\nname: style\ndescription: 글을 다듬는 기준\n---\n"
+                     "# 문체\n\n## 보고서를 쓸 때\n\n"
+                     + "- 쉬운 말로 쓴다.\n" * 400
+                     + "\n- [한국어](references/ko.md) · 한국어 문장\n")
+        argv = ["--workdir", repo, "--agent", "writer", "--provider", "ollama",
+                "--model", "gemma-test", "--task", "회의록을 보고서로 써 주세요",
+                "--runs-dir", os.path.join(base, "writer-runs"),
+                "--policy", "deny", "--retries", "0", "--quiet"]
+        with_guide = profile_mod.tomllib is not None
+        if with_guide:
+            workspace = os.path.join(base, "writer-workspace.toml")
+            with open(workspace, "w", encoding="utf-8") as fh:
+                fh.write("[repos.style]\npath = '{}'\naccess = \"ro\"\n"
+                         "guide = \"SKILL.md\"\n".format(style))
+            argv += ["--workspace", workspace]
+        with FakeOllama([
+            ollama_reply(calls=[("write_file", {"path": "notes.md",
+                                                "content": "x"})]),
+            ollama_reply(calls=[("write_file", {"path": "output/report.md",
+                                                "content": "초안\n"})]),
+            ollama_reply(calls=[("task_complete", {"summary": "draft"})]),
+            ollama_reply(calls=[("edit_file", {"path": "output/report.md",
+                                               "old_string": "초안",
+                                               "new_string": "수정본"})]),
+            ollama_reply(calls=[("task_complete",
+                                 {"summary": "output/report.md 검토 후 수정"})]),
+        ]) as fake:
+            sink = io.StringIO()
+            with contextlib.redirect_stdout(sink), \
+                    contextlib.redirect_stderr(sink):
+                code = agent_cli.main(argv + ["--base-url", fake.url])
+        with open(os.path.join(repo, "output", "report.md"),
+                  encoding="utf-8") as fh:
+            written = fh.read()
+        offered = sorted(t["function"]["name"] for t in fake.requests[0]["tools"])
+        report(name, code == 0 and written == "수정본\n"
+               and not os.path.exists(os.path.join(repo, "notes.md"))
+               and offered == ["edit_file", "list_files", "read_file",
+                               "search_files", "task_complete", "write_file"],
+               "exit={} tools={}".format(code, offered))
+        gate = fake.requests[3]["messages"][-1]["content"]
+        report("  the first task_complete is answered with the review step",
+               gate.startswith("REVIEW BEFORE FINISHING")
+               and "output/report.md" in gate)
+        if with_guide:
+            prompt = fake.requests[0]["messages"][0]["content"]
+        else:
+            sandbox = Sandbox(repo)
+            sandbox.register_repo("style", style, "ro", guide="SKILL.md")
+            prompt = sandbox.prompt_section()
+        report("  the style guide enters the prompt as an outline, not whole",
+               "## 보고서를 쓸 때" in prompt and "글을 다듬는 기준" in prompt
+               and "references/ko.md" in prompt and "쉬운 말로 쓴다" not in prompt)
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -1137,6 +1583,15 @@ def main():
         scenario_inbox(base)
         scenario_fold_meta_title(base)
         scenario_host_message_validation(base)
+        scenario_tool_scope(base)
+        scenario_text_preservation(base)
+        scenario_resume_dangling_call(base)
+        scenario_custom_provider(base)
+        scenario_command_timeout(base)
+        scenario_ollama_provider(base)
+        scenario_num_ctx_compaction(base)
+        scenario_text_tool_calls(base)
+        scenario_writer_spec(base)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     print("")

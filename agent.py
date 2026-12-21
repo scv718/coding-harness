@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import sys
 import time
 
@@ -22,13 +23,13 @@ if hasattr(sys.stdout, "reconfigure"):
 from harness.loop import AgentLoop
 from harness.pipeline import run_pipeline
 from harness.policy import CommandPolicy
-from harness.profile import load_profile
+from harness.profile import load_profile, load_toml
 from harness.providers import ProviderError, build_provider
 from harness.router import ModelRouter
 from harness.sandbox import Sandbox, SandboxViolation
 from harness.tools import ToolContext
 from harness.agents import ContextPolicy, get_spec, spec_names
-from harness.runs import default_index_path, emit_finished, emit_started
+from harness.runs import emit_finished, emit_started
 from harness import worktree
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -53,10 +54,27 @@ def build_parser():
     parser.add_argument("--fallback-models", default="",
                         help="comma-separated backup model ids, tried in order on failure")
     parser.add_argument("--provider", default="openrouter",
-                        choices=["openrouter", "custom"])
+                        choices=["openrouter", "custom", "ollama"],
+                        help="custom = any OpenAI-compatible endpoint; "
+                             "ollama = an Ollama server's own /api/chat route")
     parser.add_argument("--base-url", default=None,
-                        help="[custom] OpenAI-compatible base URL")
-    parser.add_argument("--api-key", default=None)
+                        help="[custom] OpenAI-compatible base URL, e.g. "
+                             "http://localhost:8000/v1 (or CUSTOM_BASE_URL); "
+                             "[ollama] server address, default "
+                             "http://localhost:11434 (or OLLAMA_HOST)")
+    parser.add_argument("--api-key", default=None,
+                        help="API key (or OPENROUTER_API_KEY / CUSTOM_API_KEY; "
+                             "optional for custom and ollama)")
+    parser.add_argument("--num-ctx", type=int, default=None,
+                        help="the model's context length in tokens. Sizes "
+                             "compaction and tool output to that window and "
+                             "warns when a prompt no longer fits; with "
+                             "--provider ollama it is also sent with every "
+                             "request (options.num_ctx)")
+    parser.add_argument("--think", default=None,
+                        choices=["off", "on", "low", "medium", "high", "max"],
+                        help="[ollama] thinking for models that support it "
+                             "(default: the model's own setting)")
     task_group = parser.add_mutually_exclusive_group()
     task_group.add_argument("--task", help="task text (not needed in --mode chat)")
     task_group.add_argument("--task-file", help="file containing the task text")
@@ -92,9 +110,17 @@ def build_parser():
                         help="checkpoint.json to resume an interrupted run")
     parser.add_argument("--no-checkpoint", action="store_true")
     parser.add_argument("--compact-chars", type=int, default=None,
-                        help="estimated context size that triggers compaction")
+                        help="estimated context size that triggers compaction "
+                             "(default 240000, or derived from --num-ctx)")
     parser.add_argument("--keep-messages", type=int, default=None)
     parser.add_argument("--no-compaction", action="store_true")
+    parser.add_argument("--no-text-tool-calls", action="store_true",
+                        help="do not accept tool calls a model wrote as "
+                             "reply text instead of using the tool channel")
+    parser.add_argument("--output-dir", default=None,
+                        help="folder inside the workdir that file tools may "
+                             "write to; everything else becomes read-only "
+                             "(the writer agent defaults to output)")
     parser.add_argument("--workspace", default=None,
                         help="TOML file registering additional repos "
                              "([repos.NAME] path=... access=\"rw\"|\"ro\")")
@@ -131,14 +157,13 @@ def load_task_text(args, parser):
 
 
 def load_workspace(path, sandbox):
-    import tomllib
-    with open(path, "rb") as fh:
-        data = tomllib.load(fh)
+    data = load_toml(path)
     repos = data.get("repos") or {}
     registered = []
     for name, spec in repos.items():
         access = str(spec.get("access", "ro")).lower()
-        sandbox.register_repo(name, spec["path"], access)
+        sandbox.register_repo(name, spec["path"], access,
+                              guide=spec.get("guide"))
         registered.append("{}({})".format(name, access))
     return registered
 
@@ -167,9 +192,12 @@ class EventLogger:
 
 
 def build_extra_body(args):
-    if not args.variant:
-        return None
-    return {"reasoning": {"effort": args.variant}}
+    body = {}
+    if args.variant:
+        body["reasoning"] = {"effort": args.variant}
+    if args.think and args.provider == "ollama":
+        body["think"] = {"off": False, "on": True}.get(args.think, args.think)
+    return body or None
 
 
 def resolve_policy_mode(args):
@@ -222,6 +250,21 @@ class SimpleResult:
         return self.status == "completed"
 
 
+def install_stop_handlers():
+    """Treat a stop request (Ctrl+Break on Windows, SIGTERM elsewhere) like
+    Ctrl+C, so the run checkpoints and records how it ended."""
+    def stop(signum, frame):
+        raise KeyboardInterrupt
+
+    for name in ("SIGBREAK", "SIGTERM"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, stop)
+            except (OSError, ValueError):
+                pass
+
+
 def _artifacts(run_dir):
     names = ("checkpoint.json", "events.jsonl", "transcript.json", "final.json")
     try:
@@ -234,6 +277,7 @@ def _artifacts(run_dir):
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    install_stop_handlers()
     task_text = None if args.mode == "chat" else load_task_text(args, parser)
 
     run_dir = None
@@ -279,14 +323,14 @@ def main(argv=None):
         try:
             registered = load_workspace(args.workspace, sandbox)
             print("[harness] workspace repos: {}".format(", ".join(registered)))
-        except (OSError, KeyError, ValueError) as exc:
+        except (OSError, KeyError, ValueError, RuntimeError) as exc:
             print("error: workspace: {}".format(exc), file=sys.stderr)
             return 1
 
     try:
         profile = load_profile(sandbox.root, args.profile)
-    except FileNotFoundError as exc:
-        print("error: {}".format(exc), file=sys.stderr)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print("error: profile: {}".format(exc), file=sys.stderr)
         return 1
     if profile is not None and args.no_test_gate:
         profile.enforce_tests = False
@@ -316,10 +360,8 @@ def main(argv=None):
     fallbacks = [m.strip() for m in args.fallback_models.split(",") if m.strip()]
 
     overrides = {
-        "api_key": args.api_key or (
-            os.environ.get("CUSTOM_API_KEY") if args.provider == "custom" else None),
-        "base_url": args.base_url or (
-            os.environ.get("CUSTOM_BASE_URL") if args.provider == "custom" else None),
+        "api_key": args.api_key,
+        "base_url": args.base_url,
         "request_timeout": args.request_timeout,
         "max_retries": args.retries,
     }
@@ -336,9 +378,23 @@ def main(argv=None):
     eff_max_turns = args.max_turns or (spec.max_turns if spec else 40)
     eff_compact_chars = args.compact_chars or context_pol.compact_chars
     eff_keep_messages = args.keep_messages or context_pol.keep_messages
+    eff_num_ctx = args.num_ctx or (spec.model_policy.num_ctx if spec else None)
+    eff_temperature = args.temperature
+    if eff_temperature is None and spec is not None:
+        eff_temperature = spec.model_policy.temperature
+
+    output_dir = args.output_dir or (spec.output_dir if spec else None)
+    if output_dir:
+        try:
+            if not args.dry_run:
+                os.makedirs(sandbox.resolve(output_dir), exist_ok=True)
+            sandbox.restrict_writes(output_dir)
+        except (SandboxViolation, OSError) as exc:
+            print("error: --output-dir: {}".format(exc), file=sys.stderr)
+            return 1
 
     run_id = None
-    index_path = default_index_path()
+    index_path = os.path.join(args.runs_dir, "index.jsonl")
     if run_dir is not None:
         run_id = os.path.basename(run_dir)
     run_type = {"single": "coding_agent", "pipeline": "pipeline",
@@ -364,8 +420,10 @@ def main(argv=None):
     common = dict(max_turns=eff_max_turns,
                   total_timeout=args.timeout or None,
                   quiet=args.quiet,
-                  temperature=args.temperature,
+                  temperature=eff_temperature,
                   max_tokens=args.max_tokens,
+                  num_ctx=eff_num_ctx,
+                  text_tool_calls=not args.no_text_tool_calls,
                   extra_body=build_extra_body(args),
                   enable_compaction=(context_pol.enable_compaction
                                      and not args.no_compaction),
@@ -384,6 +442,16 @@ def main(argv=None):
         print("mode          : {} (agent: {})".format(args.mode, agent_label))
         print("policy        : {}".format(ctx.policy.mode))
         print("checkpoint    : {}".format(checkpoint_path or "(disabled)"))
+        if eff_num_ctx:
+            from harness.context import ContextMeter
+            meter = ContextMeter(eff_num_ctx, args.max_tokens)
+            print("context       : num_ctx {} -> compact at {}".format(
+                eff_num_ctx,
+                "{} chars".format(eff_compact_chars) if eff_compact_chars
+                else "~{} tokens, tool results cut at ~{} tokens".format(
+                    meter.compact_tokens, meter.result_tokens)))
+        if output_dir:
+            print("writes        : only inside {}/".format(output_dir))
         if args.mode in ("single", "chat"):
             print("spec          : {} - {}".format(spec.name, spec.description))
             allowed = "all" if spec.allowed_tools is None else (
@@ -411,8 +479,9 @@ def main(argv=None):
                             system_prompt=spec.system_prompt,
                             checkpoint_path=checkpoint_path,
                             extra_body=build_extra_body(args),
-                            temperature=args.temperature,
+                            temperature=eff_temperature,
                             max_tokens=args.max_tokens,
+                            num_ctx=eff_num_ctx,
                             first_message=(args.task or None),
                             non_interactive=not sys.stdin.isatty(),
                             event_sink=logger)
@@ -431,18 +500,18 @@ def main(argv=None):
             if run_dir:
                 _dump_json(os.path.join(run_dir, "transcript.json"),
                            info["messages"])
-            if info["status"] == "interrupted":
-                logger.close()
-                print_summary(result)
-                return 130
         elif args.mode == "pipeline":
             role_models = {}
             for role in ("planner", "implementer", "reviewer"):
                 role_models[role] = (getattr(args, role + "_model") or primary_model)
             result = run_pipeline(router, role_models, ctx, task_text,
                                   review_rounds=args.review_rounds,
-                                  checkpoint_dir=run_dir, **common)
+                                  checkpoint_dir=run_dir, event_sink=logger,
+                                  inbox_path=os.path.join(run_dir, "inbox.jsonl"),
+                                  **common)
             phases = result.phases
+            _dump_json(os.path.join(run_dir, "transcript.json"),
+                       result.transcript)
         else:
             loop = AgentLoop(router, primary_model, ctx,
                              system_prompt=spec.system_prompt or None,
@@ -462,6 +531,16 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("\ninterrupted by user (checkpoint saved)", file=sys.stderr)
         logger.close()
+        if run_id:
+            _dump_json(os.path.join(run_dir, "final.json"),
+                       {"status": "interrupted", "success": False,
+                        "final_text": "(interrupted before finishing)"})
+            try:
+                emit_finished(index_path, run_id=run_id,
+                              result_status="interrupted",
+                              artifacts=_artifacts(run_dir))
+            except (OSError, TimeoutError):
+                pass
         return 130
     finally:
         logger.close()
@@ -520,7 +599,8 @@ def main(argv=None):
         print("[harness] artifacts: {}".format(run_dir))
 
     if not result.success:
-        return {"max_turns": 2, "tool_loop_stalled": 5, "analysis_only": 6}.get(
+        return {"max_turns": 2, "tool_loop_stalled": 5, "analysis_only": 6,
+                "interrupted": 130}.get(
             result.status, 3 if result.status == "timeout" else 4)
     return 0
 
