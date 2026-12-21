@@ -1,9 +1,0 @@
-{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 18508, "prompt_tokens": 2050}
-{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 12526, "prompt_tokens": 2100}
-{"type": "tool_done", "turn": 2, "tool": "write_file", "ok": true, "args_preview": "{'path': 'tests/task0283_test.gd', 'content': 'extends Node\\n\\nfunc _ready():\\n\\t# Initialize a strategy loop (as if in Godot environment)\\n\\tvar threat = prelo", "result_chars": 42}
-{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 4771, "prompt_tokens": 2350}
-{"type": "tool_done", "turn": 3, "tool": "run_command", "ok": true, "args_preview": "{'command': 'cd .. && godot -headless -s tests/task0283_test.gd'}", "result_chars": 105}
-{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 4649, "prompt_tokens": 2462}
-{"type": "tool_done", "turn": 4, "tool": "run_command", "ok": true, "args_preview": "{'command': 'cd .. && ./godot -headless -s tests/task0283_test.gd'}", "result_chars": 101}
-{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 10003, "prompt_tokens": 2573}
-{"type": "tool_done", "turn": 5, "tool": "task_complete", "ok": true, "args_preview": "{'summary': \"The `tests/task0283_test.gd` file was created to implement a regression test for the strategy loop (Threat and Dungeon interaction). The file mocks", "result_chars": 26}

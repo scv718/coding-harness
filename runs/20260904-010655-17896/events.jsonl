@@ -1,7 +1,0 @@
-{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 68531, "prompt_tokens": 2050}
-{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 9171, "prompt_tokens": 1930}
-{"type": "tool_done", "turn": 2, "tool": "read_file", "ok": false, "args_preview": "{'path': 'tests/task0277_test.gd'}", "result_chars": 47}
-{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 4204, "prompt_tokens": 2021}
-{"type": "tool_done", "turn": 3, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4328}
-{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 105891, "prompt_tokens": 4051}
-{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 28301, "prompt_tokens": 4022}

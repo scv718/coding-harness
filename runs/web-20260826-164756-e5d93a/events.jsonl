@@ -1,2 +1,0 @@
-{"type": "llm_done", "turn": 1, "model": "stealth/ox-alpha", "duration_ms": 2013, "prompt_tokens": 117}
-{"type": "assistant_message", "turn": 1, "text": "pong"}

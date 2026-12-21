@@ -1,8 +1,0 @@
-{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 3977, "prompt_tokens": 2338}
-{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 4998, "prompt_tokens": 2372}
-{"type": "tool_done", "turn": 3, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 281}
-{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 5132, "prompt_tokens": 2521}
-{"type": "tool_done", "turn": 4, "tool": "list_files", "ok": true, "args_preview": "{'path': 'scripts'}", "result_chars": 3863}
-{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 8353, "prompt_tokens": 3922}
-{"type": "tool_done", "turn": 5, "tool": "read_file", "ok": true, "args_preview": "{'path': 'scripts/dungeon_manager.gd'}", "result_chars": 8627}
-{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 65348, "prompt_tokens": 2050}

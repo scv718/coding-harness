@@ -1,6 +1,0 @@
-{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 6930, "prompt_tokens": 1800}
-{"type": "tool_done", "turn": 1, "tool": "write_file", "ok": true, "args_preview": "{'path': 'hello.txt', 'content': 'hello world'}", "result_chars": 28}
-{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 5007, "prompt_tokens": 1909}
-{"type": "tool_done", "turn": 2, "tool": "read_file", "ok": true, "args_preview": "{'path': 'hello.txt'}", "result_chars": 60}
-{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 7212, "prompt_tokens": 1997}
-{"type": "tool_done", "turn": 3, "tool": "task_complete", "ok": true, "args_preview": "{'summary': 'Created a file named hello.txt in the working directory with the exact content \"hello world\". Verified the file exists and contains the correct con", "result_chars": 26}

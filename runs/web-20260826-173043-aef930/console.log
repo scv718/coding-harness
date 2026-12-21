@@ -1,7 +1,0 @@
-[turn 1/40] -> model
-[turn 1/40] <- stealth/ox-alpha (5865 ms)
-  [1] list_files({'path': '.'}) -> ok
-[turn 2/40] -> model
-[turn 2/40] <- stealth/ox-alpha (4975 ms)
-  [2] read_file({'path': 'app.py'}) -> ok
-[turn 3/40] -> model

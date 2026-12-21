@@ -1,4 +1,0 @@
-{"type": "llm_done", "turn": 3, "model": "stealth/ox-alpha", "duration_ms": 6012, "prompt_tokens": 1460}
-{"type": "tool_done", "turn": 3, "tool": "read_file", "ok": true, "args_preview": "{'path': 'app.py'}", "result_chars": 146}
-{"type": "llm_done", "turn": 4, "model": "stealth/ox-alpha", "duration_ms": 6625, "prompt_tokens": 1554}
-{"type": "tool_done", "turn": 4, "tool": "edit_file", "ok": true, "args_preview": "{'new_string': 'def mul(a, b):\\n    \"\"\"Return the product of a and b.\"\"\"\\n    return a * b', 'old_string': 'def mul(a, b):\\n    return a * b', 'path': 'app.py'}", "result_chars": 49}

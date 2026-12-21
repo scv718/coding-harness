@@ -1,9 +1,0 @@
-{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 71581, "prompt_tokens": 2050}
-{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 8979, "prompt_tokens": 1986}
-{"type": "tool_done", "turn": 2, "tool": "list_files", "ok": true, "args_preview": "{}", "result_chars": 364}
-{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 4730, "prompt_tokens": 2152}
-{"type": "tool_done", "turn": 3, "tool": "list_files", "ok": true, "args_preview": "{'path': 'tests'}", "result_chars": 4294}
-{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 9553, "prompt_tokens": 4065}
-{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 13594, "prompt_tokens": 4028}
-{"type": "tool_done", "turn": 5, "tool": "search_files", "ok": true, "args_preview": "{'pattern': 'Potion', 'path': '.'}", "result_chars": 12684}
-{"type": "llm_done", "turn": 6, "model": "qwen3-coder:30b", "duration_ms": 38403, "prompt_tokens": 2050}

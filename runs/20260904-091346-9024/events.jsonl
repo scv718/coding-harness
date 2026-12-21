@@ -1,2 +1,0 @@
-{"type": "llm_done", "turn": 23, "model": "qwen3-coder:30b", "duration_ms": 73181, "prompt_tokens": 2604}
-{"type": "tool_done", "turn": 23, "tool": "task_complete", "ok": true, "args_preview": "{'summary': 'The original request involved analyzing a list of Godot project files including texture imports (.ctex, .md5) and a test script (inventory_mock.gd)", "result_chars": 26}

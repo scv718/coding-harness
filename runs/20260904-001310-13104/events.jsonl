@@ -1,9 +1,0 @@
-{"type": "llm_done", "turn": 1, "model": "qwen3-coder:30b", "duration_ms": 8023, "prompt_tokens": 3998}
-{"type": "tool_done", "turn": 1, "tool": "list_files", "ok": true, "args_preview": "{'path': '.'}", "result_chars": 281}
-{"type": "llm_done", "turn": 2, "model": "qwen3-coder:30b", "duration_ms": 5409, "prompt_tokens": 1873}
-{"type": "tool_done", "turn": 2, "tool": "read_file", "ok": true, "args_preview": "{'path': 'README.md'}", "result_chars": 55}
-{"type": "llm_done", "turn": 3, "model": "qwen3-coder:30b", "duration_ms": 4490, "prompt_tokens": 1957}
-{"type": "tool_done", "turn": 3, "tool": "read_file", "ok": true, "args_preview": "{'path': 'project.godot'}", "result_chars": 4895}
-{"type": "llm_done", "turn": 4, "model": "qwen3-coder:30b", "duration_ms": 8660, "prompt_tokens": 3678}
-{"type": "tool_done", "turn": 4, "tool": "read_file", "ok": true, "args_preview": "{'path': 'scenes/main_3d.tscn'}", "result_chars": 6229}
-{"type": "llm_done", "turn": 5, "model": "qwen3-coder:30b", "duration_ms": 61766, "prompt_tokens": 2050}
