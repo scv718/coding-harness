@@ -59,9 +59,24 @@ Rules:
 REVIEW_GATE = """REVIEW BEFORE FINISHING - the draft exists; check it once before the task can complete:
 1. Re-read it with read_file: {files}
 2. Against the task: every requested item is there, nothing unrequested was added, and names, numbers and dates match the sources.
-3. Against the style guide, if one is attached: rewrite the sentences that break its rules.
+3. {guide}
 4. Fix what you found with edit_file. If nothing needs fixing, change nothing.
 Then call task_complete again with the output path and what the review changed."""
+
+GUIDE_STEP = ("Against the style guide, if one is attached: rewrite the "
+              "sentences that break its rules.")
+
+GUIDE_STEP_UNREAD = (
+    "Against the style guide: you have not opened it yet, only its outline. "
+    "Read the parts of {where} that fit this document first - the sections "
+    "and files are listed under WORKSPACE, for example {example} - then "
+    "rewrite the sentences that break its rules.")
+
+GUIDE_UNREAD = (
+    "NOT DONE - the style guide has still not been read, so the draft was "
+    "not checked against it. Read the parts of {where} that fit this "
+    "document (listed under WORKSPACE, for example {example}), fix the "
+    "draft where it breaks the guide's rules, then call task_complete.")
 
 
 @dataclass(frozen=True)
@@ -151,12 +166,29 @@ class WriterCompletionPolicy:
         if not written and not (out_root and _has_files(out_root)):
             return ("NOT DONE - no document has been written yet. Write it "
                     "with write_file, then call task_complete.")
+        # A long guide reaches the model as an outline only; a review
+        # against rules it never read checks nothing, so reading it is asked
+        # for in the checklist and once more if it was skipped.
+        unread = tool_ctx.sandbox.unread_guides()
+        guide = {}
+        if unread:
+            guide = {
+                "where": ", ".join("repository {!r}".format(name)
+                                   for name, _ in unread),
+                "example": 'read_file(path="{}", repo="{}")'.format(
+                    unread[0][1], unread[0][0]),
+            }
         done = getattr(tool_ctx, "review_rounds_done", 0)
-        if done >= self.review_rounds:
-            return None
-        tool_ctx.review_rounds_done = done + 1
-        return REVIEW_GATE.format(
-            files=", ".join(written) or "the files in the output folder")
+        if done < self.review_rounds:
+            tool_ctx.review_rounds_done = done + 1
+            return REVIEW_GATE.format(
+                files=", ".join(written) or "the files in the output folder",
+                guide=GUIDE_STEP_UNREAD.format(**guide) if unread
+                else GUIDE_STEP)
+        if unread and not getattr(tool_ctx, "guide_reminded", False):
+            tool_ctx.guide_reminded = True
+            return GUIDE_UNREAD.format(**guide)
+        return None
 
 
 def _has_files(root):

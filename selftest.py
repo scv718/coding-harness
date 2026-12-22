@@ -1515,6 +1515,9 @@ def scenario_writer_spec(base):
                                                "new_string": "수정본"})]),
             ollama_reply(calls=[("task_complete",
                                  {"summary": "output/report.md 검토 후 수정"})]),
+            ollama_reply(calls=[("read_file", {"path": "style/references/ko.md"})]),
+            ollama_reply(calls=[("task_complete",
+                                 {"summary": "output/report.md 지침 대조"})]),
         ]) as fake:
             sink = io.StringIO()
             with contextlib.redirect_stdout(sink), \
@@ -1534,11 +1537,24 @@ def scenario_writer_spec(base):
                gate.startswith("REVIEW BEFORE FINISHING")
                and "output/report.md" in gate)
         if with_guide:
+            reminder = fake.requests[5]["messages"][-1]["content"]
+            report("  finishing with the attached guide unread is refused once",
+                   'repo="style"' in gate and reminder.startswith("NOT DONE")
+                   and len(fake.requests) == 7,
+                   "requests={}".format(len(fake.requests)))
             prompt = fake.requests[0]["messages"][0]["content"]
         else:
+            # No TOML reader on this Python: ask the completion rule itself.
             sandbox = Sandbox(repo)
             sandbox.register_repo("style", style, "ro", guide="SKILL.md")
             prompt = sandbox.prompt_section()
+            ctx = ToolContext(sandbox)
+            ctx.written_paths.append("output/report.md")
+            rule = get_spec("writer").completion
+            answers = [rule.on_task_complete(ctx) for _ in range(3)]
+            report("  finishing with the attached guide unread is refused once",
+                   'repo="style"' in answers[0]
+                   and answers[1].startswith("NOT DONE") and answers[2] is None)
         report("  the style guide enters the prompt as an outline, not whole",
                "## 보고서를 쓸 때" in prompt and "글을 다듬는 기준" in prompt
                and "references/ko.md" in prompt and "쉬운 말로 쓴다" not in prompt)
