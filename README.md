@@ -208,7 +208,9 @@ medium|high|max`로 조절한다(생각에 쓴 토큰도 `--max-tokens`에 포�
 흐름은 초안 → 자체 검토 → 수정이다. 초안을 쓰고 `task_complete`를 부르면 처음
 한 번은 끝내지 않고 검토 항목(초안 다시 읽기, 과제·원자료·문체 지침과 대조, 고칠
 곳 수정)을 돌려준다. 검토 뒤 다시 `task_complete`를 불러야 끝난다. 아무것도 쓰지
-않고 끝내려 하면 거부한다.
+않고 끝내려 하면 거부한다. 붙인 지침이 길어 목차만 프롬프트에 들어간 경우, 지침
+저장소의 파일을 하나도 읽지 않았으면 검토 항목에서 먼저 읽으라고 하고, 읽지 않은
+채 끝내려 하면 한 번 더 돌려보낸다.
 
 문체 지침은 읽기 전용 저장소로 붙인다. 예: humanizer 스킬 폴더(MIT)를 붙이기.
 
@@ -402,7 +404,7 @@ register_spec(AgentSpec(
 
 ## 검증 상태 (2026-12-21)
 
-- `python selftest.py` — **77/77 통과**
+- `python selftest.py` — **78/78 통과**
   (Windows: Python 3.10 · 3.11 · 3.14, Linux(WSL Ubuntu): Python 3.14)
 - 각본대로 답하는 로컬 OpenAI 호환 서버를 띄워 실제 `agent.py`·`server.py`를 거친
   확인: single · pipeline(LGTM) · chat, UI에서 세션 생성 → 실행 중 대화 조회 →
