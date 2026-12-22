@@ -60,6 +60,15 @@ class ToolContext:
         self.profile = None
         self.deadline = None  # wall-clock limit of the running loop, if any
         self.written_paths = []  # files this run created or changed
+        # Optional tools that exist for this run. The agent loop sets it from
+        # its tool scope; set it yourself when dispatching tools directly.
+        self.extra_tools = set()
+        # name -> {"description": ..., "parameters": ...}: what a tool says
+        # about itself in this run, where that differs from the registry.
+        self.tool_overrides = {}
+        # Files in which edit_lines added or removed lines and that have not
+        # been read since: the numbers the model holds for them are stale.
+        self.renumbered = set()
 
 
 class UndecodableText(Exception):
@@ -146,36 +155,61 @@ def _decode_output(data):
 
 
 class ToolSpec:
-    def __init__(self, name, description, parameters, func):
+    def __init__(self, name, description, parameters, func, optional=False):
         self.name = name
         self.description = description
         self.parameters = parameters
         self.func = func
+        # An optional tool is no part of "all tools": it exists only for an
+        # agent whose tool scope names it.
+        self.optional = optional
 
 
 TOOL_REGISTRY = {}
 
 
-def tool(name, description, parameters):
+def tool(name, description, parameters, optional=False):
     def decorator(func):
-        TOOL_REGISTRY[name] = ToolSpec(name, description, parameters, func)
+        TOOL_REGISTRY[name] = ToolSpec(name, description, parameters, func,
+                                       optional)
         return func
     return decorator
 
 
-def get_tool_specs():
-    return [
-        {"name": spec.name, "description": spec.description,
-         "parameters": spec.parameters}
-        for spec in TOOL_REGISTRY.values()
-    ]
+def optional_tools(names):
+    """The optional tools among these names."""
+    return {name for name in names or ()
+            if name in TOOL_REGISTRY and TOOL_REGISTRY[name].optional}
+
+
+def _exists_for(ctx, spec):
+    return not spec.optional or spec.name in (
+        getattr(ctx, "extra_tools", None) or ())
+
+
+def get_tool_specs(ctx=None):
+    """Tool definitions as a model is offered them. Without a context these
+    are the standard tools; a context adds the optional tools switched on
+    for its run and applies its tool_overrides."""
+    overrides = getattr(ctx, "tool_overrides", None) or {}
+    specs = []
+    for spec in TOOL_REGISTRY.values():
+        if not _exists_for(ctx, spec):
+            continue
+        entry = {"name": spec.name, "description": spec.description,
+                 "parameters": spec.parameters}
+        entry.update(overrides.get(spec.name) or {})
+        specs.append(entry)
+    return specs
 
 
 def execute_tool(ctx, call):
     spec = TOOL_REGISTRY.get(call.name)
-    if spec is None:
+    if spec is None or not _exists_for(ctx, spec):
         return "ERROR: unknown tool {!r}. Available tools: {}".format(
-            call.name, ", ".join(sorted(TOOL_REGISTRY)))
+            call.name, ", ".join(sorted(
+                name for name, known in TOOL_REGISTRY.items()
+                if _exists_for(ctx, known))))
     if getattr(call, "parse_error", False):
         return ("ERROR: your previous arguments were not valid JSON. "
                 "Re-send the tool call with properly escaped JSON arguments.")
@@ -283,6 +317,7 @@ def read_file(ctx, path, offset=None, limit=None, repo=None):
     footer = "" if start + len(window) > total else \
         "\n[...more lines; call again with offset={}]".format(start + len(window))
     ctx.sandbox.note_read(abs_path)
+    ctx.renumbered.discard(_rel(ctx, abs_path))
     return header + "\n" + body + footer
 
 
@@ -491,6 +526,208 @@ def edit_file(ctx, path, old_string, new_string, replace_all=False, repo=None):
         _rel(ctx, abs_path), n, len(text), len(new_text))
 
 
+_LINE_NUMBER_RE = re.compile(r"^\s*(\d+)\s*:?\s*$")
+_NUMBER_PREFIX_RE = re.compile(r"^\s*(\d+):(?: |$)")
+
+
+def _edit_list(edits):
+    """`edits` as a list. Models also send the list as a JSON string, or a
+    single edit without the list around it."""
+    if isinstance(edits, str):
+        try:
+            edits = json.loads(edits)
+        except ValueError:
+            raise ToolFailure("edits is a string that is not valid JSON; send "
+                              "a list of {line, problem, text} objects")
+    if isinstance(edits, dict):
+        edits = [edits]
+    if not isinstance(edits, list):
+        raise ToolFailure("edits must be a list of {line, problem, text} "
+                          "objects")
+    return edits
+
+
+def _line_number(value):
+    """A line number as models write it: 12, "12", or "   12: " copied from
+    a numbered listing. None when it is not one."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value == int(value):
+        return int(value)
+    if isinstance(value, str):
+        match = _LINE_NUMBER_RE.match(value)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def check_line_edits(edits, total):
+    """Sort line edits for a file of `total` lines into those that can be
+    applied and those that cannot: ({line: text}, [(position, fault), ...]),
+    positions counted from 1. Of several edits to one line the first counts.
+    edit_lines applies nothing when there is a fault; a caller that would
+    rather apply the sound ones can."""
+    wanted, faults = {}, []
+    for index, edit in enumerate(_edit_list(edits), 1):
+        if not isinstance(edit, dict):
+            faults.append((index, "not an object"))
+            continue
+        number = _line_number(edit.get("line"))
+        new = edit.get("text")
+        if number is None:
+            faults.append((index, "line must be a line number, got "
+                                  "{!r}".format(edit.get("line"))))
+        elif not 1 <= number <= total:
+            faults.append((index, "line {} does not exist (the file has {} "
+                                  "lines)".format(number, total)))
+        elif not isinstance(new, str):
+            faults.append((index, "text must be a string ('' removes the "
+                                  "line)"))
+        elif number in wanted:
+            faults.append((index, "line {} is listed twice".format(number)))
+        else:
+            wanted[number] = new
+    return wanted, faults
+
+
+def _replacement_lines(text, number, old):
+    """The lines one correction stands for. A line break closing the text is
+    the line's own ending, not an extra empty line; and when the correction
+    was copied together with its "  12: " listing prefixes, those go."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if text.endswith("\n"):
+        text = text[:-1]
+    parts = text.split("\n")
+    first = _NUMBER_PREFIX_RE.match(parts[0])
+    if not first or int(first.group(1)) != number \
+            or _NUMBER_PREFIX_RE.match(old):
+        return parts
+    for offset, part in enumerate(parts):
+        match = _NUMBER_PREFIX_RE.match(part)
+        if match and int(match.group(1)) == number + offset:
+            parts[offset] = part[match.end():]
+    return parts
+
+
+def apply_line_edits(text, wanted):
+    """`text` with the lines in `wanted` ({line: replacement}, as
+    check_line_edits returns it) replaced the way edit_lines does it: a
+    replacement may hold several lines, '' removes the line, and every line
+    keeps its own line ending. Returns (new text, number of lines changed,
+    whether lines were added or removed)."""
+    lines = text.splitlines(keepends=True)
+    newline = _dominant_newline(text)
+    changed, renumbered = 0, False
+    for number, new in wanted.items():
+        old = lines[number - 1]
+        content = old.splitlines()[0]
+        ending = old[len(content):]
+        parts = [] if new == "" else _replacement_lines(new, number, content)
+        replacement = newline.join(parts) + ending if parts else ""
+        if replacement != old:
+            lines[number - 1] = replacement
+            changed += 1
+            renumbered = renumbered or len(parts) != 1
+    return "".join(lines), changed, renumbered
+
+
+@tool("edit_lines",
+      "Correct single lines of a text file and leave every other line "
+      "untouched. Line numbers are the ones read_file shows. Send all "
+      "corrections for the file in one call; after a call that adds or "
+      "removes lines, read the file again before another.",
+      {
+          "type": "object",
+          "properties": {
+              "path": _PATH_SCHEMA,
+              "edits": {
+                  "type": "array",
+                  # The shape is spelled out as well: not every server
+                  # passes the item schema on to the model.
+                  "description": "One object per line to change: "
+                                 "{\"line\": number, \"problem\": \"what is "
+                                 "wrong, in a few words\", \"text\": \"the "
+                                 "corrected line\"}.",
+                  "items": {
+                      "type": "object",
+                      "properties": {
+                          "line": {"type": "integer",
+                                   "description": "Number of the line to "
+                                                  "replace."},
+                          "problem": {"type": "string",
+                                      "description": "What is wrong with "
+                                                     "the line, in a few "
+                                                     "words."},
+                          "text": {"type": "string",
+                                   "description": "The corrected line, "
+                                                  "complete. May hold several "
+                                                  "lines: to insert, repeat "
+                                                  "the old line and add the "
+                                                  "new ones. '' removes the "
+                                                  "line."},
+                      },
+                      "required": ["line", "problem", "text"],
+                  },
+              },
+              "repo": _REPO_SCHEMA,
+          },
+          "required": ["path", "edits"],
+      }, optional=True)
+def edit_lines(ctx, path, edits, repo=None):
+    edits = _edit_list(edits)
+    abs_path = ctx.sandbox.writable_path(path, repo=repo)
+    if not os.path.isfile(abs_path):
+        raise ToolFailure("file not found: {}; use read_file first.".format(path))
+    with open(abs_path, "rb") as fh:
+        raw = fh.read()
+    try:
+        text, codec, bom = _decode_text(raw, ctx)
+    except UndecodableText as exc:
+        raise ToolFailure("cannot edit {}: {}; refusing to rewrite it.".format(
+            _rel(ctx, abs_path), exc))
+    total = len(text.splitlines())
+    rel = _rel(ctx, abs_path)
+    if not edits:
+        return "changed 0 of {} lines in {} (no edits given)".format(total, rel)
+    if rel in ctx.renumbered:
+        # Applying numbers from before the shift would change the wrong
+        # lines without any sign of it, so this is refused, not warned about.
+        raise ToolFailure(
+            "the last edit_lines call added or removed lines in {}, so the "
+            "line numbers you have are out of date. Read it with read_file, "
+            "then send the edits with the numbers shown there.".format(rel))
+    # Every edit is checked before any is applied: the numbers refer to one
+    # listing of the file, so a call that is partly wrong changes nothing.
+    wanted, faults = check_line_edits(edits, total)
+    if faults:
+        more = len(faults) - 8
+        raise ToolFailure(
+            "nothing was changed. Correct this and send all edits again: "
+            + "; ".join("edit {}: {}".format(*fault) for fault in faults[:8])
+            + ("; and {} more".format(more) if more > 0 else ""))
+    new_text, changed, renumbered = apply_line_edits(text, wanted)
+    same = len(wanted) - changed
+    result = "changed {} of {} lines in {}".format(changed, total, rel)
+    if same:
+        result += " ({} edit(s) repeated the line as it was)".format(same)
+    if not changed:
+        return result
+    data = _encode_text(new_text, codec, bom, "text")
+    with open(abs_path, "wb") as fh:
+        fh.write(data)
+    _note_written(ctx, abs_path)
+    if renumbered:
+        # The file is not listed again here: most reviews end with this
+        # call, and a second copy of the document would be read for nothing.
+        ctx.renumbered.add(rel)
+        result += (" The file now has {} lines and their numbers have "
+                   "changed; read it again before editing more "
+                   "lines.".format(len(new_text.splitlines())))
+    return result
+
+
 def run_command_internal(ctx, command, timeout_sec=None):
     pol = getattr(ctx, "policy", None)
     if pol is not None:
@@ -629,6 +866,24 @@ def git_diff(ctx, staged=False, repo=None):
       })
 def task_complete(ctx, summary):
     return "task_complete acknowledged"
+
+
+# What task_complete says about itself in a run that wants one-line summaries
+# (put into ToolContext.tool_overrides). A long summary costs output time and
+# is of no use where only the files a run leaves behind are read.
+TASK_COMPLETE_SHORT = {
+    "description": "Signal that the task is fully complete and verified. "
+                   "One short line is enough.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string",
+                        "description": "One short line, for example the path "
+                                       "of the file written or changed."},
+        },
+        "required": ["summary"],
+    },
+}
 
 
 def _note_written(ctx, abs_path):

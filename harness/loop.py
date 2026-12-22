@@ -12,7 +12,7 @@ from .providers import ToolCall
 from .runs import _acquire_lock, _release_lock
 from .textcalls import recover_tool_calls
 from .tools import (PLATFORM_NAME, execute_tool, get_tool_specs,
-                    run_command_internal)
+                    optional_tools, run_command_internal)
 
 SYSTEM_PROMPT = """You are an autonomous agent working inside a fixed working directory on {platform}.
 
@@ -155,13 +155,16 @@ class AgentLoop:
         # None = every tool; an empty collection = no tools at all.
         self.allowed_tools = (set(allowed_tools)
                               if allowed_tools is not None else None)
+        # Optional tools exist only for an agent whose scope names them.
+        tool_ctx.extra_tools = optional_tools(self.allowed_tools)
         self.checkpoint_path = checkpoint_path
         self.enable_compaction = bool(enable_compaction)
         # With a known context length (num_ctx, in tokens) the loop measures
         # the conversation against that window; an explicit compact_chars
         # still decides when to compact.
         self.num_ctx = int(num_ctx) if num_ctx else None
-        self.meter = (ContextMeter(self.num_ctx, max_tokens, self._specs())
+        self.meter = (ContextMeter(self.num_ctx, max_tokens,
+                                   self._specs(self.allowed_tools))
                       if self.num_ctx else None)
         self.compact_by_tokens = self.meter is not None and compact_chars is None
         self.compact_chars = int(compact_chars if compact_chars is not None
@@ -200,10 +203,19 @@ class AgentLoop:
         if not self.quiet:
             print(message, file=sys.stderr, flush=True)
 
-    def _specs(self):
-        specs = get_tool_specs()
-        if self.allowed_tools is not None:
-            specs = [s for s in specs if s["name"] in self.allowed_tools]
+    def _allowed_now(self):
+        """The tool scope as it stands. A completion policy may change it as
+        the work moves on (tools_now), so it is asked before every request
+        and again before every call."""
+        hook = getattr(self.completion_policy, "tools_now", None)
+        if hook is None:
+            return self.allowed_tools
+        return hook(self.tool_ctx, self.allowed_tools)
+
+    def _specs(self, allowed):
+        specs = get_tool_specs(self.tool_ctx)
+        if allowed is not None:
+            specs = [s for s in specs if s["name"] in allowed]
         return specs
 
     def _estimate_chars(self, messages):
@@ -523,7 +535,6 @@ class AgentLoop:
                          elapsed_seconds=time.time() - self.started)
 
     def _run_turns(self, task, messages, deadline):
-        specs = self._specs()
         status = "error"
         final_text = ""
 
@@ -537,6 +548,9 @@ class AgentLoop:
                 status = "max_turns"
                 final_text = "(stopped: max turns ({}) reached)".format(self.max_turns)
                 break
+            specs = self._specs(self._allowed_now())
+            if self.meter is not None:
+                self.meter.set_tools(specs)
             self.maybe_compact(messages)
             self.pump_inbox(messages)
             self.turns_used += 1
@@ -603,10 +617,11 @@ class AgentLoop:
                                 "call the task_complete tool, or continue using tools to "
                                 "modify files and verify your work.")
                     else:
+                        offered = {s["name"] for s in specs}
                         work_tools = "/".join(
-                            n for n in ("write_file", "edit_file", "run_command")
-                            if self.allowed_tools is None
-                            or n in self.allowed_tools)
+                            n for n in ("write_file", "edit_file",
+                                        "edit_lines", "run_command")
+                            if n in offered)
                         hint = ("You have produced analysis only and no actual file changes. "
                                 "If the task is truly done, call the task_complete tool with a "
                                 "summary. Otherwise, use the tools ({}) to actually modify "
@@ -630,14 +645,14 @@ class AgentLoop:
                 sig = _tool_sig(call)
                 call.arguments = _sanitize_tool_args(call.arguments)
                 preview_args = str(call.arguments)[:200]
-                if self.allowed_tools is not None \
-                        and call.name not in self.allowed_tools:
+                allowed = self._allowed_now()
+                if allowed is not None and call.name not in allowed:
                     # The model can name tools it was never offered; the scope
                     # has to hold at execution time, not only in the tool list.
                     outcome = ("ERROR: tool {!r} is not available to this agent. "
                                "Available tools: {}".format(
                                    call.name,
-                                   ", ".join(sorted(self.allowed_tools)) or "(none)"))
+                                   ", ".join(sorted(allowed)) or "(none)"))
                 else:
                     outcome = execute_tool(self.tool_ctx, call)
                     if self.meter is not None:

@@ -83,10 +83,12 @@ class FakeProvider:
     def __init__(self, steps):
         self.steps = list(steps)
         self.chat_calls = []
+        self.tools_offered = []
 
     def chat(self, *, model, messages, tools=None, temperature=None,
              max_tokens=None, extra_body=None):
         self.chat_calls.append([dict(m) for m in messages])
+        self.tools_offered.append([t["name"] for t in tools or []])
         step = self.steps.pop(0)
         if isinstance(step, Exception):
             raise step
@@ -1564,6 +1566,152 @@ def scenario_writer_spec(base):
         return False
 
 
+def scenario_writer_options(base):
+    name = "writer options: guide in the prompt, review by line, draft kept"
+    try:
+        import contextlib
+        import io
+        import agent as agent_cli
+        from harness.agents import FACT_CHECKS
+        from harness.tools import TASK_COMPLETE_SHORT
+        repo = make_sample_repo(base)
+        guide = os.path.join(base, "guide.md")
+        with open(guide, "w", encoding="utf-8") as fh:
+            fh.write("---\nlicense: MIT\n---\n# 문체\n- 쉬운 말로 쓴다.\n")
+        checks = os.path.join(base, "checks.md")
+        with open(checks, "w", encoding="utf-8") as fh:
+            fh.write("# 검토\n\n- 표의 합계가 맞는지 본다.\n")
+        runs = os.path.join(base, "option-runs")
+        argv = ["--workdir", repo, "--agent", "writer", "--provider", "ollama",
+                "--model", "gemma-test", "--task", "회의록을 보고서로 써 주세요",
+                "--runs-dir", runs, "--run-id", "opt", "--policy", "deny",
+                "--retries", "0", "--quiet", "--short-summary",
+                "--guide", guide, "--patch-review", "--keep-draft",
+                "--review-checks", "facts", "--review-checks", checks]
+        draft = "제목\n첫 줄\n둘째 줄\n"
+        path = "output/report.md"
+        with FakeOllama([
+            ollama_reply(calls=[("write_file", {"path": path,
+                                                "content": draft})]),
+            ollama_reply(calls=[("task_complete", {"summary": "초안"})]),
+            ollama_reply(calls=[("write_file", {"path": path,
+                                                "content": "다시 씀\n"})]),
+            ollama_reply(calls=[("edit_lines", {"path": path, "edits": [
+                {"line": 3, "problem": "말투", "text": "바뀌면 안 되는 줄"},
+                {"line": 9, "problem": "없는 줄", "text": "x"}]})]),
+            # The list as a JSON string and the number as text also arrive.
+            ollama_reply(calls=[("edit_lines", {"path": path, "edits": json.dumps(
+                [{"line": "2", "problem": "말투", "text": "첫 줄 고침"}])})]),
+            ollama_reply(calls=[("task_complete", {"summary": path})]),
+        ]) as fake:
+            sink = io.StringIO()
+            with contextlib.redirect_stdout(sink), \
+                    contextlib.redirect_stderr(sink):
+                code = agent_cli.main(argv + ["--base-url", fake.url])
+        with open(os.path.join(repo, "output", "report.md"),
+                  encoding="utf-8") as fh:
+            final = fh.read()
+        kept = os.path.join(runs, "opt", "draft", "output", "report.md")
+        kept_text = ""
+        if os.path.isfile(kept):
+            with open(kept, encoding="utf-8") as fh:
+                kept_text = fh.read()
+        report(name, code == 0 and final == "제목\n첫 줄 고침\n둘째 줄\n"
+               and kept_text == draft,
+               "exit={} final={!r} draft kept={}".format(
+                   code, final, kept_text == draft))
+
+        def offered(request):
+            return sorted(t["function"]["name"] for t in request["tools"])
+
+        answers = [r["messages"][-1]["content"] for r in fake.requests]
+        report("  once the review has begun only single lines can change",
+               offered(fake.requests[0]) == [
+                   "edit_file", "list_files", "read_file", "search_files",
+                   "task_complete", "write_file"]
+               and offered(fake.requests[2]) == [
+                   "edit_lines", "list_files", "read_file", "search_files",
+                   "task_complete"]
+               and answers[3].startswith("ERROR")
+               and answers[4].startswith("ERROR"),
+               "after the gate: {}".format(offered(fake.requests[2])))
+        prompt = fake.requests[0]["messages"][0]["content"]
+        gate = answers[2]
+        report("  the guide is in the prompt whole; the checklist carries "
+               "the numbered draft and the added checks",
+               "쉬운 말로 쓴다" in prompt and "license" not in prompt
+               and "    2: 첫 줄" in gate and FACT_CHECKS[0] in gate
+               and "표의 합계가 맞는지 본다." in gate)
+        summary_tool = [t["function"] for t in fake.requests[0]["tools"]
+                        if t["function"]["name"] == "task_complete"][0]
+        report("  a short summary is what task_complete asks for",
+               summary_tool["description"]
+               == TASK_COMPLETE_SHORT["description"])
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_optional_tool(base):
+    name = "edit_lines: not offered to, nor run for, an agent with all tools"
+    try:
+        repo = make_sample_repo(base)
+        provider = FakeProvider([
+            assistant(tool_calls=[call("edit_lines", {
+                "path": "app.py",
+                "edits": [{"line": 1, "problem": "x", "text": "broken"}]},
+                "o1")]),
+            assistant(tool_calls=[call("task_complete", {"summary": "ok"},
+                                       "o2")]),
+        ])
+        ctx = ToolContext(Sandbox(repo))
+        spec = get_spec("coding")
+        result = AgentLoop(provider, "fake/model", ctx,
+                           system_prompt=spec.system_prompt,
+                           allowed_tools=spec.allowed_tools,
+                           completion_policy=spec.completion,
+                           max_turns=3, quiet=True).run("fix")
+        answer = provider.chat_calls[1][-1]["content"]
+        with open(os.path.join(repo, "app.py"), encoding="utf-8") as fh:
+            untouched = fh.read() == APP_BUGGY
+        report(name, result.success and untouched
+               and "edit_lines" not in provider.tools_offered[0]
+               and answer.startswith("ERROR: unknown tool")
+               and "edit_lines" not in answer.split("Available tools:")[1],
+               answer[:60])
+        # An agent whose scope names the tool gets it.
+        ctx.extra_tools = {"edit_lines"}
+        original = "첫째\r\n둘째\r\n셋째\r\n넷째".encode("cp949")
+        target = os.path.join(repo, "legacy.txt")
+        with open(target, "wb") as fh:
+            fh.write(original)
+        out = dispatch_tool(ctx, "edit_lines", {"path": "legacy.txt", "edits": [
+            {"line": 2, "problem": "한 줄 추가", "text": "둘째\n새 줄"},
+            {"line": 3, "problem": "필요 없음", "text": ""}]})
+        with open(target, "rb") as fh:
+            after = fh.read()
+        report("  lines are replaced, inserted and removed in the file's "
+               "own encoding and line endings",
+               out.startswith("changed 2 of 4 lines")
+               and after == "첫째\r\n둘째\r\n새 줄\r\n넷째".encode("cp949"),
+               out[:40])
+        # The numbers have shifted: old ones must not reach the file.
+        again = {"path": "legacy.txt", "edits": [
+            {"line": 4, "problem": "x", "text": "끝"}]}
+        refused = dispatch_tool(ctx, "edit_lines", again)
+        dispatch_tool(ctx, "read_file", {"path": "legacy.txt"})
+        out = dispatch_tool(ctx, "edit_lines", again)
+        report("  after lines were added or removed, further edits wait "
+               "for a fresh read",
+               refused.startswith("ERROR") and "read_file" in refused
+               and out.startswith("changed 1 of 4 lines"), refused[:60])
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
 def main():
     base = tempfile.mkdtemp(prefix="harness_selftest_")
     try:
@@ -1608,6 +1756,8 @@ def main():
         scenario_num_ctx_compaction(base)
         scenario_text_tool_calls(base)
         scenario_writer_spec(base)
+        scenario_writer_options(base)
+        scenario_optional_tool(base)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     print("")

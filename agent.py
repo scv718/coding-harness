@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import signal
 import sys
 import time
@@ -20,6 +21,7 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
+from harness.context import ContextMeter, estimate_tokens
 from harness.loop import AgentLoop
 from harness.pipeline import run_pipeline
 from harness.policy import CommandPolicy
@@ -27,8 +29,10 @@ from harness.profile import load_profile, load_toml
 from harness.providers import ProviderError, build_provider
 from harness.router import ModelRouter
 from harness.sandbox import Sandbox, SandboxViolation
-from harness.tools import ToolContext
-from harness.agents import ContextPolicy, get_spec, spec_names
+from harness.tools import TASK_COMPLETE_SHORT, ToolContext, optional_tools
+from harness.agents import (FACT_CHECKS, ContextPolicy, get_spec, load_checks,
+                            load_guide, reviews_drafts, spec_names,
+                            spec_with_options)
 from harness.runs import emit_finished, emit_started
 from harness import worktree
 
@@ -124,6 +128,28 @@ def build_parser():
     parser.add_argument("--workspace", default=None,
                         help="TOML file registering additional repos "
                              "([repos.NAME] path=... access=\"rw\"|\"ro\")")
+    parser.add_argument("--short-summary", action="store_true",
+                        help="[--mode single] ask for a one-line "
+                             "task_complete summary instead of an account "
+                             "of the work")
+    parser.add_argument("--guide", default=None, metavar="FILE",
+                        help="[--mode single] put this file whole into the "
+                             "system prompt as the guide to follow (a "
+                             "leading --- front-matter block is left out). "
+                             "For a short guide; use it instead of a "
+                             "workspace guide, not with one")
+    parser.add_argument("--patch-review", action="store_true",
+                        help="[writer] the review corrects single lines "
+                             "(edit_lines) instead of writing the document "
+                             "again")
+    parser.add_argument("--review-checks", action="append", default=None,
+                        metavar="facts|FILE",
+                        help="[writer] add items to the review checklist: "
+                             "facts for the built-in set, or a file with "
+                             "one item per line (repeatable)")
+    parser.add_argument("--keep-draft", action="store_true",
+                        help="[writer] keep the first draft under "
+                             "<run dir>/draft/ before the review changes it")
     parser.add_argument("--policy", choices=["interactive", "yolo", "deny"],
                         default=None,
                         help="command approval mode (default: interactive if "
@@ -154,6 +180,90 @@ def load_task_text(args, parser):
     if not parts:
         parser.error("provide --task and/or --task-file")
     return "\n\n".join(parts).strip()
+
+
+def load_run_options(args, parser):
+    """The opt-in behaviour asked for, checked before the run creates
+    anything; {} when none is asked for."""
+    for_writer = [flag for flag, on in (
+        ("--patch-review", args.patch_review),
+        ("--review-checks", args.review_checks),
+        ("--keep-draft", args.keep_draft)) if on]
+    asked = for_writer + [flag for flag, on in (
+        ("--short-summary", args.short_summary),
+        ("--guide", args.guide)) if on]
+    if not asked:
+        return {}
+    if args.mode != "single":
+        parser.error("{} cannot be used with --mode {}".format(
+            ", ".join(asked), args.mode))
+    if for_writer:
+        try:
+            spec = get_spec(args.agent)
+        except KeyError:
+            spec = None     # an unknown agent is reported further down
+        if spec is not None and not reviews_drafts(spec):
+            parser.error(
+                "{} belong to the draft review of a writing agent (for "
+                "example --agent writer); agent {!r} has no such "
+                "review".format(", ".join(for_writer), spec.name))
+    options = {"short_summary": args.short_summary,
+               "patch_review": args.patch_review,
+               "guide": None, "checks": ()}
+    if args.guide:
+        try:
+            options["guide"] = load_guide(args.guide)
+        except (OSError, ValueError) as exc:
+            parser.error("cannot use --guide: {}".format(exc))
+    checks = []
+    for value in args.review_checks or []:
+        if value == "facts":
+            items = FACT_CHECKS
+        else:
+            try:
+                items = load_checks(value)
+            except (OSError, ValueError) as exc:
+                parser.error("cannot use --review-checks {}: {}".format(
+                    value, exc))
+        checks.extend(item for item in items if item not in checks)
+    options["checks"] = tuple(checks)
+    return options
+
+
+def option_labels(args, options):
+    labels = []
+    if options.get("short_summary"):
+        labels.append("short-summary")
+    if options.get("guide"):
+        labels.append("guide")
+    if options.get("patch_review"):
+        labels.append("patch-review")
+    if options.get("checks"):
+        labels.append("review-checks")
+    if args.keep_draft:
+        labels.append("keep-draft")
+    return labels
+
+
+def inherit_drafts(checkpoint, draft_dir):
+    """A resumed run usually gets a run folder of its own. Bring along the
+    first drafts kept by the run it continues, so they stay the ones kept."""
+    earlier = os.path.join(os.path.dirname(os.path.abspath(checkpoint)), "draft")
+    if not os.path.isdir(earlier) \
+            or os.path.realpath(earlier) == os.path.realpath(draft_dir):
+        return
+    for folder, _, names in os.walk(earlier):
+        for name in names:
+            source = os.path.join(folder, name)
+            target = os.path.join(draft_dir, os.path.relpath(source, earlier))
+            if os.path.exists(target):
+                continue
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copyfile(source, target)
+            except OSError as exc:
+                print("[warn] earlier draft {} not carried over: {}".format(
+                    name, exc), file=sys.stderr)
 
 
 def load_workspace(path, sandbox):
@@ -266,7 +376,8 @@ def install_stop_handlers():
 
 
 def _artifacts(run_dir):
-    names = ("checkpoint.json", "events.jsonl", "transcript.json", "final.json")
+    names = ("checkpoint.json", "events.jsonl", "transcript.json", "final.json",
+             "draft")
     try:
         present = set(os.listdir(run_dir))
     except OSError:
@@ -279,6 +390,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     install_stop_handlers()
     task_text = None if args.mode == "chat" else load_task_text(args, parser)
+    run_options = load_run_options(args, parser)
 
     run_dir = None
     run_id = None
@@ -353,6 +465,19 @@ def main(argv=None):
         except KeyError as exc:
             print("error: {}".format(exc), file=sys.stderr)
             return 1
+    if run_options:
+        if run_options["short_summary"] and spec.allowed_tools is not None \
+                and "task_complete" not in spec.allowed_tools:
+            print("[harness] --short-summary has no effect: agent {} does "
+                  "not call task_complete".format(spec.name))
+            run_options["short_summary"] = False
+        draft_dir = (os.path.join(run_dir, "draft")
+                     if args.keep_draft and run_dir else None)
+        spec = spec_with_options(spec, draft_dir=draft_dir, **run_options)
+        if run_options["short_summary"]:
+            ctx.tool_overrides["task_complete"] = TASK_COMPLETE_SHORT
+        if draft_dir and args.resume:
+            inherit_drafts(args.resume, draft_dir)
     primary_model = (args.model
                      or (spec.model_policy.primary if spec else "") or "")
     if not primary_model:
@@ -382,6 +507,21 @@ def main(argv=None):
     eff_temperature = args.temperature
     if eff_temperature is None and spec is not None:
         eff_temperature = spec.model_policy.temperature
+
+    if run_options.get("guide"):
+        if any(entry["guide"] for entry in sandbox.repos.values()):
+            print("[warn] --guide is used together with a workspace guide; "
+                  "the model is then told about two guides. Use one of them.",
+                  file=sys.stderr)
+        if eff_num_ctx:
+            budget = ContextMeter(eff_num_ctx, args.max_tokens).compact_tokens
+            size = estimate_tokens(run_options["guide"])
+            if size > budget // 4:
+                print("[warn] --guide is about {} tokens, more than a quarter "
+                      "of the ~{} tokens num_ctx {} leaves before compaction. "
+                      "Shorten it, or attach it as a workspace guide so only "
+                      "its outline sits in the prompt.".format(
+                          size, budget, eff_num_ctx), file=sys.stderr)
 
     output_dir = args.output_dir or (spec.output_dir if spec else None)
     if output_dir:
@@ -443,7 +583,6 @@ def main(argv=None):
         print("policy        : {}".format(ctx.policy.mode))
         print("checkpoint    : {}".format(checkpoint_path or "(disabled)"))
         if eff_num_ctx:
-            from harness.context import ContextMeter
             meter = ContextMeter(eff_num_ctx, args.max_tokens)
             print("context       : num_ctx {} -> compact at {}".format(
                 eff_num_ctx,
@@ -457,8 +596,12 @@ def main(argv=None):
             allowed = "all" if spec.allowed_tools is None else (
                 ", ".join(spec.allowed_tools) or "(none)")
             print("allowed tools : {}".format(allowed))
+            ctx.extra_tools = optional_tools(spec.allowed_tools)
+        if run_options:
+            print("options       : {}".format(
+                ", ".join(option_labels(args, run_options)) or "-"))
         print("tools:")
-        for tool_spec in get_tool_specs():
+        for tool_spec in get_tool_specs(ctx):
             print("  - {:<13} {}".format(tool_spec["name"], tool_spec["description"]))
         return 0
 
@@ -579,7 +722,7 @@ def main(argv=None):
                 main_repo=main_repo_root,
                 do_merge=args.merge_after_success))
 
-    _dump_json(os.path.join(run_dir, "final.json"), {
+    final = {
         "status": result.status,
         "success": result.success,
         "turns": result.turns_used,
@@ -589,7 +732,11 @@ def main(argv=None):
         "verdict": getattr(result, "verdict", None),
         "finish_notes": finish_notes,
         "final_text": result.final_text,
-    }) if run_dir else None
+    }
+    if run_options:
+        # Which opt-ins shaped this run; absent when none did.
+        final["options"] = option_labels(args, run_options)
+    _dump_json(os.path.join(run_dir, "final.json"), final) if run_dir else None
 
     print_summary(result, phases=phases,
                   compactions=getattr(result, "compactions", 0))

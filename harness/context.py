@@ -53,10 +53,15 @@ class ContextMeter:
         reserve = min(reserve, self.num_ctx // 2)
         self.compact_tokens = max(256, int((self.num_ctx - reserve) * 0.85))
         self.result_tokens = max(128, self.compact_tokens // 4)
-        self.overhead = estimate_tokens(
-            json.dumps(tools, ensure_ascii=False)) if tools else 0
+        self.set_tools(tools)
         # Reported prompt tokens / estimated ones, learned from each reply.
         self.ratio = 1.0
+
+    def set_tools(self, tools):
+        """The tool definitions go out with every request and count against
+        the window; call again when the set offered to the model changes."""
+        self.overhead = estimate_tokens(
+            json.dumps(tools, ensure_ascii=False)) if tools else 0
 
     def size(self, messages):
         """Expected tokens of these messages alone."""
