@@ -367,10 +367,14 @@ class OllamaProvider(OpenAICompatProvider):
         raw_msg = {"role": "assistant", "content": content}
         if stored_calls:
             raw_msg["tool_calls"] = stored_calls
-        return ChatResult(
+        result = ChatResult(
             content=content,
             tool_calls=tool_calls,
             finish_reason=data.get("done_reason"),
             usage=usage,
             raw_assistant_message=raw_msg,
         )
+        # Reasoning is not kept in the conversation; its size is, so a run
+        # shows whether the model was thinking and how much.
+        result.thinking_chars = len(msg.get("thinking") or "")
+        return result

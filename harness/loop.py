@@ -225,21 +225,25 @@ class AgentLoop:
     def _window_split(self, messages, limit):
         """Where the kept tail starts when compacting against a token budget:
         at most keep_messages, and never more than half the budget, so the
-        tail cannot refill the window by itself. Returns (first, tail_start);
-        the task statement stays verbatim when it is small."""
+        tail cannot refill the window by itself. Returns (first, tail_start).
+
+        The task statement is what everything else is judged against, so it
+        stays verbatim whenever it fits the budget together with the system
+        prompt; the tail then only gets the room that is left."""
+        fixed = self.meter.estimate(messages[:2])
+        keep_task = len(messages) > 2 and fixed <= limit
+        tail_cap = min(limit // 2, limit - fixed) if keep_task else limit // 2
         idx = max(2, len(messages) - self.keep_messages)
         while idx > 2 and messages[idx].get("role") == "tool":
             idx -= 1
         while len(messages) - idx > 2 \
-                and self.meter.size(messages[idx:]) > limit // 2:
+                and self.meter.size(messages[idx:]) > tail_cap:
             step = idx + 1
             while step < len(messages) and messages[step].get("role") == "tool":
                 step += 1
             if step >= len(messages):
                 break
             idx = step
-        keep_task = (len(messages) > 2
-                     and self.meter.size(messages[1:2]) <= limit // 4)
         return (2 if keep_task else 1), idx
 
     def maybe_compact(self, messages):
@@ -311,9 +315,11 @@ class AgentLoop:
                           + transcript[len(transcript) - (cap - head):])
         sys_p = ("You compress agent transcripts. Output terse markdown "
                  "with exactly these sections: GOAL, FILES TOUCHED, KEY DECISIONS, "
-                 "FAILURES/BLOCKERS, TEST STATUS, NEXT STEPS. Under GOAL keep "
-                 "every requirement of the task. Preserve exact file paths, "
-                 "command names and error types. No padding.")
+                 "FACTS AND RULES LEARNED, FAILURES/BLOCKERS, TEST STATUS, "
+                 "NEXT STEPS. Under GOAL keep every requirement of the task. "
+                 "Under FACTS AND RULES LEARNED keep what was read from files "
+                 "and still matters for the rest of the work. Preserve exact "
+                 "file paths, command names and error types. No padding.")
         try:
             res = self._chat(
                 messages=[{"role": "system", "content": sys_p},
@@ -549,11 +555,13 @@ class AgentLoop:
             model_used = getattr(result, "model_used", None) or self.model
             self.log("[turn {}/{}] <- {} ({} ms)".format(
                 turn, self.max_turns, model_used, int(llm_ms)))
-            self._emit({"type": "llm_done", "turn": turn,
-                        "model": model_used, "duration_ms": int(llm_ms),
-                        "prompt_tokens": result.usage.get("prompt_tokens"),
-                        "completion_tokens":
-                            result.usage.get("completion_tokens")})
+            done = {"type": "llm_done", "turn": turn,
+                    "model": model_used, "duration_ms": int(llm_ms),
+                    "prompt_tokens": result.usage.get("prompt_tokens"),
+                    "completion_tokens": result.usage.get("completion_tokens")}
+            if getattr(result, "thinking_chars", None) is not None:
+                done["thinking_chars"] = result.thinking_chars
+            self._emit(done)
             if self.meter is not None:
                 for warning in self.meter.observe(
                         expected, result.usage,

@@ -21,6 +21,7 @@ class Sandbox:
                 "workdir does not exist or is not a directory: {}".format(self.root))
         self._norm_root = _norm(self.root)
         self.repos = {}
+        self.read_repos = set()   # attached repos this run has read from
         self.write_root = None
 
     def restrict_writes(self, relpath):
@@ -45,6 +46,29 @@ class Sandbox:
 
     def repo_names(self):
         return sorted(self.repos)
+
+    def note_read(self, abs_path):
+        norm = _norm(abs_path)
+        for name, entry in self.repos.items():
+            if norm.startswith(entry["norm"] + os.sep):
+                self.read_repos.add(name)
+
+    def unread_guides(self):
+        """(repo, guide file) for every attached guide the model has seen
+        only as an outline: too long to sit in the prompt whole, and nothing
+        of its repository read so far."""
+        pending = []
+        for name in sorted(self.repos):
+            entry = self.repos[name]
+            if not entry["guide"] or name in self.read_repos:
+                continue
+            try:
+                text = _guide_text(entry["root"], entry["guide"])
+            except OSError:
+                continue
+            if len(text) > GUIDE_INLINE_CHARS:
+                pending.append((name, entry["guide"]))
+        return pending
 
     def _base_for(self, repo):
         if not repo:
@@ -147,14 +171,19 @@ _HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)#\s]+)(#[^)]*)?\)")
 
 
+def _guide_text(repo_root, guide):
+    with open(os.path.join(repo_root, guide), "r", encoding="utf-8-sig",
+              errors="replace") as fh:
+        return fh.read(400000)
+
+
 def guide_digest(repo_root, guide, repo_name, cap=GUIDE_INLINE_CHARS):
     """A guide file as it goes into the system prompt: whole when short,
     otherwise its description, heading outline (with line numbers) and the
     files it points to, so the model reads the parts it needs itself."""
     path = os.path.join(repo_root, guide)
     try:
-        with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
-            text = fh.read(400000)
+        text = _guide_text(repo_root, guide)
     except OSError as exc:
         return "  guide {}: unreadable ({})".format(guide, exc)
     if len(text) <= cap:

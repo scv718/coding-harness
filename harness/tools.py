@@ -282,6 +282,7 @@ def read_file(ctx, path, offset=None, limit=None, repo=None):
                      for i, ln in enumerate(window, start=start))
     footer = "" if start + len(window) > total else \
         "\n[...more lines; call again with offset={}]".format(start + len(window))
+    ctx.sandbox.note_read(abs_path)
     return header + "\n" + body + footer
 
 
