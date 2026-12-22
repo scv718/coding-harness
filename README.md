@@ -232,6 +232,43 @@ python agent.py --workdir D:\docs\weekly --agent writer `
 시스템 프롬프트에는 `SKILL.md`의 목차 요약만 들어가고, `references/` 아래 참고
 파일은 모델이 `read_file(path="references/ko.md", repo="style")`로 읽는다.
 
+#### 고르는 옵션 (기본은 모두 꺼짐)
+하나씩 따로 켠다. 하나도 켜지 않으면 모델에 보내는 요청(메시지와 도구 정의)은
+옵션이 없던 때와 같다.
+
+- `--short-summary` — `task_complete`의 요약을 한 줄로 받는다. 시스템 프롬프트에
+  규칙 한 줄이 붙고 도구 설명이 "한 줄이면 된다"로 바뀐다. 결과 파일만 쓰는 곳에서
+  긴 요약은 출력 시간만 쓴다. `task_complete`로 끝나는 에이전트면 writer가 아니어도
+  된다. planner·reviewer처럼 글로 끝나는 에이전트에 주면 효과가 없다고 알리고
+  그대로 실행한다.
+- `--guide FILE` — 파일 전체를 시스템 프롬프트의 GUIDE 절로 넣는다. 맨 앞의 `---`
+  머리말(출처·라이선스를 적는 자리)은 빼고 넣는다. 짧은 지침에 쓴다: 지침 파일을
+  읽는 턴이 없어지고 초안부터 지침을 따른다. `--num-ctx`를 준 실행에서 지침이
+  압축 기준의 4분의 1을 넘으면 경고한다. workspace의 `guide =`와 함께 쓰지 않는다
+  (모델에 지침이 둘이라고 알리게 되어 경고한다). writer가 아닌 에이전트에도 쓸 수
+  있다.
+- `--patch-review` — [writer] 검토 단계에서 문서를 다시 쓰지 않고 줄 단위로만
+  고친다. 검토 항목에 초안이 줄 번호와 함께 실려 오고(6000자를 넘으면 `read_file`로
+  읽으라고 한다), 모델은 `edit_lines`로 고칠 줄만 보낸다. 검토가 시작되면
+  `write_file`·`edit_file`은 도구 목록에서 빠지고 불러도 실행되지 않는다.
+- `--review-checks facts|FILE` — [writer] 검토 항목을 더한다. `facts`는 내장 항목
+  4개(상태를 바꿔 쓰지 않았는지, 이름·수치·날짜가 제 항목에 붙어 있는지, 빠진
+  항목, 덧붙인 내용)이고, 파일은 한 줄에 한 항목이다(글머리표·번호는 떼고 빈 줄·
+  제목·머리말은 건너뛴다). 여러 번 줄 수 있다.
+- `--keep-draft` — [writer] 첫 검토 직전의 초안을 `<run 폴더>/draft/<상대 경로>`에
+  복사한다. 이미 있는 복사본은 덮어쓰지 않는다. 모델에 보내는 요청은 바뀌지 않는다.
+  `--resume`으로 새 run 폴더에서 이어 가면 앞 실행의 `draft/`를 가져온다.
+
+writer용 옵션을 다른 에이전트나 `--mode pipeline|chat`에 주면 실행 전에 오류로
+끝난다. 켠 옵션은 `final.json`의 `options`에 남는다.
+
+```powershell
+python agent.py --workdir D:\docs\weekly --agent writer `
+  --provider ollama --model gemma3:12b --num-ctx 16384 `
+  --guide style-short.md --short-summary --patch-review `
+  --review-checks facts --keep-draft --task-file task.md
+```
+
 ### Command permission policy
 셸 명령을 패턴 분류해 세 등급으로 처리:
 - **deny**: format/diskpart/shutdown/registry/service·user 조작, mkfs·`dd of=/dev/…`·reboot,
@@ -288,6 +325,15 @@ workspace 저장소 대상 지정 가능. 모든 출력은 `--max-output-chars`�
   (한국어 Windows는 CP949)로 읽는다.
 - 같은 호출이 같은 결과로 3번 이어지고 작업 폴더도 그대로면 `tool_loop_stalled`로
   멈춘다. 호출마다 파일이 바뀌면 멈추지 않는다.
+- **`edit_lines`는 고르는 도구다.** 도구 범위(`allowed_tools`)에 이름을 적은
+  에이전트에만 보이고 실행된다. 범위를 정하지 않은 에이전트(coding 등)가 부르면
+  없는 도구로 답한다. `edits=[{line, problem, text}]`로 `read_file`이 보여 주는 줄
+  번호와 고친 줄을 받는다. `text`에 여러 줄을 주면 그 줄 자리에 들어가고 `""`이면
+  줄을 지운다. 틀린 항목(없는 줄, 같은 줄 두 번, 형식 오류)이 하나라도 있으면
+  아무것도 바꾸지 않고 전부 다시 보내라고 답한다. 줄 수가 바뀐 뒤에는 파일을 다시
+  읽기 전까지 다음 `edit_lines`를 거부한다(옛 번호로 다른 줄을 고치지 않게).
+  `problem`은 고칠 이유를 먼저 적게 하는 칸이고 실행에는 쓰지 않는다. 인코딩과
+  줄바꿈은 `edit_file`처럼 지킨다.
 
 ## 주요 옵션
 
@@ -300,6 +346,11 @@ workspace 저장소 대상 지정 가능. 모든 출력은 `--max-output-chars`�
 | `--num-ctx` | - | 모델 컨텍스트 길이(토큰). 압축·도구 출력·초과 경고의 기준 |
 | `--think` | 모델 기본값 | [ollama] thinking 끄기/켜기/강도 |
 | `--output-dir` | - (writer는 output) | 파일 도구가 쓸 수 있는 폴더를 하나로 제한 |
+| `--short-summary` | - | [single] `task_complete` 요약을 한 줄로 받음 |
+| `--guide FILE` | - | [single] 파일 전체를 시스템 프롬프트에 지침으로 넣음 (workspace `guide =`와 함께 쓰지 않음) |
+| `--patch-review` | - | [writer] 검토 때 줄 단위로만 고침 (`edit_lines`) |
+| `--review-checks facts\|FILE` | - | [writer] 검토 항목 추가 (여러 번 가능) |
+| `--keep-draft` | - | [writer] 첫 초안을 `<run 폴더>/draft/`에 보관 |
 | `--no-text-tool-calls` | - | 답변 글에 적힌 도구 호출을 읽지 않음 |
 | `--cmd-timeout` | 120 | run_command 기본 시간 제한 초 (최대 600) |
 | `--variant low/high/max` | - | reasoning.effort 힌트 |
@@ -402,10 +453,23 @@ register_spec(AgentSpec(
 폴더에만 쓰기) · `chat`(도구 없음).
 `--agent <name>` / `--mode pipeline|single|chat`으로 선택.
 
-## 검증 상태 (2026-12-21)
+도구를 `optional=True`로 등록하면 `allowed_tools`에 이름을 적은 스펙에만 보인다.
+완료 정책에 `tools_now(tool_ctx, allowed)`를 두면 턴마다 보여 줄 도구를 바꿀 수
+있다(`--patch-review`가 검토 전후로 도구를 바꾸는 방법). 실행 옵션은
+`spec_with_options(spec, ...)`가 스펙 사본을 만들어 적용하고, 등록된 스펙은 그대로
+둔다.
 
-- `python selftest.py` — **78/78 통과**
+## 검증 상태 (2026-12-22)
+
+- `python selftest.py` — **85/85 통과**
   (Windows: Python 3.10 · 3.11 · 3.14, Linux(WSL Ubuntu): Python 3.14)
+- 옵션을 모두 끈 요청이 옵션이 없던 코드와 같은지: 요청을 기록하는 로컬 서버로
+  coding · implementer · planner · reviewer · chat · pipeline · writer(workspace
+  지침 있음/없음, 압축이 일어나는 경우)를 양쪽 코드로 돌려 요청 본문이 모두 같음을
+  확인했다. `--keep-draft`만 켠 writer도 같다.
+- writer 옵션(`--short-summary` · `--guide` · `--patch-review` · `--review-checks` ·
+  `--keep-draft`)은 각본대로 답하는 로컬 서버로만 확인했다. 실제 모델로는 돌리지
+  않았다.
 - 각본대로 답하는 로컬 OpenAI 호환 서버를 띄워 실제 `agent.py`·`server.py`를 거친
   확인: single · pipeline(LGTM) · chat, UI에서 세션 생성 → 실행 중 대화 조회 →
   Stop → Resume
