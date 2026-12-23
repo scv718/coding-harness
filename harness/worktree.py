@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 
+from .gitpath import git_path
+
 
 JUNK_PATHSPECS = [
     ":/", ":!__pycache__", ":!**/__pycache__", ":!*.pyc", ":!*.pyo",
@@ -17,7 +19,7 @@ HOOK_TIMEOUT = 600
 
 def _git(repo_root, *args, timeout=60):
     try:
-        proc = subprocess.run(["git", "-C", repo_root] + list(args),
+        proc = subprocess.run([git_path(), "-C", repo_root] + list(args),
                               capture_output=True, text=True, timeout=timeout,
                               encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:

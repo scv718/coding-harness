@@ -13,7 +13,7 @@ class PolicyDecision:
 
 
 DENY_PATTERNS = [
-    ("disk/volume tooling", r"\b(format(\.com)?\s+[a-z]:|format-volume|diskpart|bcdedit)\b"),
+    ("disk/volume tooling", r"\bformat(\.com)?\s+[a-z]:|\b(format-volume|diskpart|bcdedit)\b"),
     ("cipher wipe", r"\bcipher\s+/w\b"),
     ("power control", r"\b(shutdown|restart-computer|stop-computer|logoff)(\.exe)?\b"),
     ("registry modification", r"\breg(\.exe)?\s+(add|delete|import|restore|load|unload|save|compare|copy)\b"),
@@ -29,6 +29,7 @@ LISTING = (r"(?:\s+(?:--show-current|--list|-l|-a|--all|-r|--remotes|-v|-vv|"
 
 DESTRUCTIVE_PATTERNS = [
     ("recursive delete", r"\b(remove-item|ri)\b[^|\n]*-(recurse|force)\b|(?<!\bgit )\b(rm|rmdir|rd|del|erase)\b|\bgit rm\b(?![^;&|]* --cached\b)"),
+    ("bulk delete", r"\bfind\b[^|;&\n]*\s-delete\b|\brsync\b[^|;&\n]*\s--del(?:ete\S*)?(?=\s|$)|\brobocopy\b[^|;&\n]*\s/(mir|purge)\b|\bshred\b"),
     ("file truncation", r"\bclear-content\b"),
     ("history rewrite", r"\bgit\s+(reset\s+--hard|clean\s+-[fdx]+|filter-branch|push\s+.*(--force|-f))\b"),
     ("checkout discard", r"\bgit\s+(checkout\s+([^;&|\n]*\s)?(--|\.|-f|--force)(\s|$)|restore\b|stash\s+(drop|clear)\b)"),
@@ -39,7 +40,7 @@ APPROVAL_PATTERNS = [
     ("git history mutation", r"\bgit\s+(reset|rebase|cherry-pick|tag(?!" + LISTING + r")|branch(?!" + LISTING + r"))\b"),
     ("git commit by agent", r"\bgit\s+commit\b"),
     ("git push", r"\bgit\s+push\b"),
-    ("package install", r"\b(pip3?|python3?(\.\d+)?\s+-m\s+pip|conda|npm|yarn|pnpm|bun|gem|cargo|dotnet|composer|mvn)\b[^|\n]*\b(install|add|sync|publish)\b"),
+    ("package install", r"\b(pip3?|python3?(\.\d+)?\s+-m\s+pip|conda|npm|yarn|pnpm|bun|gem|cargo|dotnet|composer)\b[^|;&\n]*\b(install|add|sync|publish)\b|\bmvnw?(\.cmd)?\b[^|;&\n]*\bdeploy\b"),
     ("remote script execution", r"\|( ?iex|invoke-expression|sh|bash|pwsh|powershell)\b|\binvoke-expression\b|\biex\b"),
     ("privileged command", r"(?:^|[;&|(]\s*)(?:sudo|doas)\b"),
 ]
@@ -53,9 +54,27 @@ ROOTED_PATH_RE = re.compile(r'(?:^|(?<=[\s="\'(<>|;&]))\\[^\\\s"\'|;&<>]+\\[^\s"
 # POSIX absolute or home-relative paths at the start of a shell word.
 POSIX_PATH_RE = re.compile(r'(?:^|(?<=[\s="\'(<>|;&]))~?/[^\s"\'|;&<>()]*')
 # Any shell word with a ".." in it; resolved against the working directory.
-PARENT_PATH_RE = re.compile(r'[^\s"\'|;&<>()=,]*\.\.[^\s"\'|;&<>()=,]*')
+PARENT_PATH_RE = re.compile(
+    r'(?<![^\s"\'|;&<>()=,])[^\s"\'|;&<>()=,]*\.\.[^\s"\'|;&<>()=,]*')
 REDIRECT_RE = re.compile(r'>>?\s*["\']?([^\s"\'|;&<>]+)')
 HARMLESS_PATHS = {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/zero"}
+
+# Programs whose quoted arguments are text to them, never a command: the
+# "rm" in pytest -k "rm or add" deletes nothing.
+TEXT_ARGS_RE = re.compile(
+    r"(?:^|(?<=[;&|(\n]))\s*(?:(?:npx|uv\s+run|poetry\s+run|"
+    r"(?:python3?(?:\.\d+)?|py)(?:\.exe)?(?:\s+-\d\S*)?\s+-m)\s+)*"
+    r"(?:pytest|py\.test|unittest|jest|vitest|mocha|go\s+test|cargo\s+test|"
+    r"dotnet\s+test|mvnw?(?:\.cmd)?|gradlew?(?:\.bat)?|git\s+(?:commit|tag|log|grep)|"
+    r"grep|rg|findstr)(?=\s)")
+# One more word of such a command: plain, or quoted without anything a shell
+# would run inside it. cmd.exe knows no single quotes.
+_PLAIN_CHAR = r"""[^\s"'`$;&|<>()]"""
+_TEXT_WORD = r'''(?:"[^"`$%]*")''' if os.name == "nt" \
+    else r'''(?:"[^"`$\\]*"|'[^']*')'''
+ARG_WORD_RE = re.compile(
+    r"\s+(?:" + _PLAIN_CHAR + "|" + _TEXT_WORD + r")+(?=[\s;&|)]|$)")
+TEXT_WORD_RE = re.compile(_TEXT_WORD)
 
 # git's own options come before the subcommand and hide it from the patterns:
 # "git -C dir --no-pager reset --hard" is judged as "git reset --hard".
@@ -100,6 +119,31 @@ def _plain_git(low):
     return "".join(out) + low[pos:]
 
 
+def _without_text_args(low):
+    """The command with the quoted arguments of test runners, searches and
+    commit messages emptied, so that words in them are not read as commands."""
+    out, pos = [], 0
+    for match in TEXT_ARGS_RE.finditer(low):
+        if match.start() < pos:
+            continue
+        out.append(low[pos:match.end()])
+        pos = match.end()
+        word = ARG_WORD_RE.match(low, pos)
+        while word:
+            out.append(TEXT_WORD_RE.sub('""', word.group(0)))
+            pos = word.end()
+            word = ARG_WORD_RE.match(low, pos)
+    return "".join(out) + low[pos:]
+
+
+# Anything that makes a line more than one plain command.
+_COMPOUND_RE = re.compile(r"[;&|<>\n`]|\$\(")
+
+
+def _words(command):
+    return re.sub(r"\s+", " ", str(command)).strip().lower()
+
+
 def _fill_in_paths(text):
     """Replace variables that hold one absolute path, so %USERPROFILE%\\x is
     checked as the path it is."""
@@ -111,14 +155,20 @@ def _fill_in_paths(text):
 
 
 class CommandPolicy:
-    def __init__(self, mode="interactive", workdir=None):
+    def __init__(self, mode="interactive", workdir=None, allow=()):
+        """`allow`: commands the operator approves beforehand. One covers
+        itself and itself with more arguments, not a line that goes on with
+        another command, and nothing that is denied outright."""
         self.mode = mode
+        self.allowed = [_words(command) for command in allow or ()
+                        if _words(command)]
         self.workdir_norm = os.path.normcase(os.path.realpath(workdir)) if workdir else None
         self._approved_cache = set()
 
     def check(self, command):
         cmd = str(command or "")
-        low = _plain_git(re.sub(r"\s+", " ", cmd.lower()).strip())
+        low = _without_text_args(
+            _plain_git(re.sub(r"\s+", " ", cmd.lower()).strip()))
         cmd = _fill_in_paths(cmd)
         for label, pattern in DENY_PATTERNS:
             if re.search(pattern, low):
@@ -212,8 +262,11 @@ class CommandPolicy:
     def approve(self, command):
         if self.mode == "yolo":
             return True
-        key = re.sub(r"\s+", " ", str(command)).strip().lower()
-        if key in self._approved_cache:
+        key = _words(command)
+        if key in self._approved_cache or key in self.allowed:
+            return True
+        if not _COMPOUND_RE.search(key) and any(
+                key.startswith(allowed + " ") for allowed in self.allowed):
             return True
         if self.mode != "interactive":
             return False

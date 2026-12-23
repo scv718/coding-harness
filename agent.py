@@ -31,9 +31,9 @@ from harness.router import ModelRouter
 from harness.sandbox import Sandbox, SandboxViolation
 from harness.tools import (TASK_COMPLETE_SHORT, ToolContext, optional_tools,
                            withheld_variables)
-from harness.agents import (FACT_CHECKS, ContextPolicy, get_spec, load_checks,
-                            load_guide, reviews_drafts, spec_names,
-                            spec_with_options)
+from harness.agents import (FACT_CHECKS, ContextPolicy, TaskCompletePolicy,
+                            get_spec, load_checks, load_guide, reviews_drafts,
+                            spec_names, spec_with_options)
 from harness.runs import emit_finished, emit_started
 from harness import worktree
 
@@ -159,6 +159,11 @@ def build_parser():
                         default=None,
                         help="command approval mode (default: interactive if "
                              "a console is attached, otherwise deny)")
+    parser.add_argument("--allow-command", action="append", default=[],
+                        metavar="COMMAND",
+                        help="approve this command beforehand, also with "
+                             "further arguments (repeatable), for example "
+                             "\"pip install\"; denied commands stay denied")
     parser.add_argument("--profile", default=None,
                         help="explicit .project-agent.toml path")
     parser.add_argument("--no-test-gate", action="store_true",
@@ -537,7 +542,8 @@ def main(argv=None):
                       max_output_chars=args.max_output_chars,
                       default_command_timeout=args.cmd_timeout)
     ctx.policy = CommandPolicy(mode=resolve_policy_mode(args),
-                               workdir=sandbox.root)
+                               workdir=sandbox.root,
+                               allow=args.allow_command)
     ctx.profile = profile
     withheld = withheld_variables()
     if withheld and args.mode != "chat":
@@ -555,6 +561,21 @@ def main(argv=None):
         except KeyError as exc:
             print("error: {}".format(exc), file=sys.stderr)
             return 1
+    if profile is not None and profile.enforce_tests \
+            and ctx.policy.mode == "deny" and (
+                spec is None or isinstance(spec.completion,
+                                           TaskCompletePolicy)):
+        for command in profile.test_commands:
+            verdict = ctx.policy.check(command)
+            if not verdict.allowed or (verdict.needs_approval
+                                       and not ctx.policy.approve(command)):
+                print("error: test_commands: {!r} would be refused ({}), so "
+                      "the task could never be completed. {}--no-test-gate "
+                      "switches the check off.".format(
+                          command, verdict.reason,
+                          "Approve it with --allow-command, or: "
+                          if verdict.allowed else ""), file=sys.stderr)
+                return 1
     if run_options:
         if run_options["short_summary"] and spec.allowed_tools is not None \
                 and "task_complete" not in spec.allowed_tools:

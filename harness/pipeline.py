@@ -180,10 +180,13 @@ def run_pipeline(router, role_models, tool_ctx, task, *,
             outcome.status = "implementer_" + impl_report.status
             outcome.final_text = impl_report.final_text
             return outcome
+        written = getattr(tool_ctx, "written_paths", None) or []
         review_task = (
-            "ORIGINAL TASK:\n{}\n\nIMPLEMENTER SUMMARY:\n{}\n\n"
+            "ORIGINAL TASK:\n{}\n\nIMPLEMENTER SUMMARY:\n{}\n\n{}"
             "Review the current working tree against the task now.".format(
-                task, impl_report.final_text))
+                task, impl_report.final_text,
+                "FILES WRITTEN: {}\n\n".format(", ".join(written[:60]))
+                if written else ""))
         review_report = execute("reviewer", review_task,
                                 max(6, max_turns // 2))
         if review_report.status != "completed":
@@ -199,10 +202,11 @@ def run_pipeline(router, role_models, tool_ctx, task, *,
             return outcome
         if round_index < max_rounds - 1:
             impl_task = (
-                "TASK:\n{}\n\nYour previous attempt was reviewed and needs "
+                "TASK:\n{}\n{}\nYour previous attempt was reviewed and needs "
                 "changes.\n\nREVIEWER ISSUES:\n{}\n\nFix these issues in the "
                 "working tree, re-run verification, then call task_complete.".format(
-                    task, verdict_text))
+                    task, IMPLEMENTER_SUFFIX.format(plan=plan_text),
+                    verdict_text))
     outcome.status = "changes_required"
     outcome.final_text = "Review still requires changes after {} round(s):\n{}".format(
         outcome.rounds_used, verdict_text)

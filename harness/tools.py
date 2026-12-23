@@ -1,6 +1,7 @@
 """Built-in agent tools: files, search, patching, shell, git."""
 import codecs
 import fnmatch
+import hashlib
 import json
 import locale
 import os
@@ -10,6 +11,8 @@ import subprocess
 import sys
 import time
 
+from .context import estimate_tokens
+from .gitpath import git_path
 from .policy import CommandPolicy  # noqa: F401  (re-exported for convenience)
 from .providers import ToolCall
 from .sandbox import Sandbox, SandboxViolation
@@ -49,6 +52,45 @@ def _truncate(text, limit):
     return text[:head] + marker + (text[-tail:] if tail else "")
 
 
+def _room(ctx):
+    """(characters, estimated tokens or None) one tool result may take."""
+    meter = getattr(ctx, "meter", None)
+    return ctx.max_output_chars, meter.result_cap() if meter else None
+
+
+def _fits(text, room):
+    chars, tokens = room
+    return len(text) <= chars and (tokens is None
+                                   or estimate_tokens(text) <= tokens)
+
+
+def shorten(text, chars):
+    """Cut text in the middle to about this many characters."""
+    return _both_ends(text, (chars, None))
+
+
+def _both_ends(text, room):
+    """The text, or its beginning and - larger - its end when it does not
+    fit the room: what a command says last is what it came to."""
+    if _fits(text, room):
+        return text
+    keep = min(room[0], len(text))
+    while True:
+        keep = max(80, keep - 80)
+        head = text[:keep // 4]
+        tail = text[len(text) - (keep - keep // 4):]
+        # Whole lines, unless one line fills the room.
+        head = head[:head.rfind("\n") + 1] or head
+        if 0 <= tail.find("\n") < len(tail) // 2:
+            tail = tail[tail.find("\n") + 1:]
+        left_out = text[len(head):len(text) - len(tail)]
+        cut = "{}\n[... {} line(s), {} characters left out here ...]\n{}".format(
+            head.rstrip("\n"), left_out.count("\n") or 1, len(left_out), tail)
+        if keep <= 80 or _fits(cut, room):
+            return cut
+        keep = keep * 4 // 5
+
+
 class ToolContext:
     def __init__(self, sandbox, max_output_chars=DEFAULT_OUTPUT_CHARS,
                  default_command_timeout=DEFAULT_COMMAND_TIMEOUT):
@@ -61,6 +103,10 @@ class ToolContext:
         self.deadline = None  # wall-clock limit of the running loop, if any
         self.written_paths = []  # files this run created or changed
         self.read_files = []     # full paths read_file has shown
+        # What the model knows of each file (see _note_shown): its content
+        # as last shown or written, and which of its lines that was.
+        self.seen_files = {}
+        self.meter = None        # ContextMeter of the running loop, if any
         self.task_text = None    # the task of the running loop
         # Optional tools that exist for this run. The agent loop sets it from
         # its tool scope; set it yourself when dispatching tools directly.
@@ -281,6 +327,13 @@ _REPO_SCHEMA = {
           "required": ["path"],
       })
 def read_file(ctx, path, offset=None, limit=None, repo=None):
+    return show_file(ctx, path, offset, limit, repo, _room(ctx))
+
+
+def show_file(ctx, path, offset=None, limit=None, repo=None, room=None):
+    """What read_file answers. With a room (see _room) it shows as many
+    lines as fit and says where to go on, so that the range it names is the
+    range the model gets to see."""
     abs_path = ctx.sandbox.resolve(path, must_exist=True, repo=repo)
     if os.path.isdir(abs_path):
         raise ToolFailure("{} is a directory; use list_files.".format(path))
@@ -312,17 +365,142 @@ def read_file(ctx, path, offset=None, limit=None, repo=None):
     window = lines[start - 1:start - 1 + limit_val]
     if not window:
         raise ToolFailure("line range is empty (file has {} lines)".format(total))
+    rel = _rel(ctx, abs_path)
+    shown = ["{:>5}: {}".format(i, ln) for i, ln in enumerate(window, start)]
+    if room is not None:
+        shown, cut = _lines_that_fit(shown, room, rel + note)
+        note += cut
+    last = start + len(shown) - 1
     header = "[{} | {} total lines | showing {}-{}{}]".format(
-        _rel(ctx, abs_path), total, start, start + len(window) - 1, note)
-    body = "\n".join("{:>5}: {}".format(i, ln)
-                     for i, ln in enumerate(window, start=start))
-    footer = "" if start + len(window) > total else \
-        "\n[...more lines; call again with offset={}]".format(start + len(window))
+        rel, total, start, last, note)
+    body = "\n".join(shown)
+    footer = "" if last >= total else \
+        "\n[...more lines; call again with offset={}]".format(last + 1)
     ctx.sandbox.note_read(abs_path)
+    _note_shown(ctx, abs_path, data, total, start, last)
     if abs_path not in ctx.read_files:
         ctx.read_files.append(abs_path)
-    ctx.renumbered.discard(_rel(ctx, abs_path))
+    ctx.renumbered.discard(rel)
     return header + "\n" + body + footer
+
+
+def _lines_that_fit(lines, room, title):
+    """(the first of the lines that fit, a note when one had to be cut)."""
+    chars = room[0] - len(title) - 200
+    tokens = None if room[1] is None \
+        else room[1] - estimate_tokens(title) - 70
+    used_chars = used_tokens = 0
+    for index, line in enumerate(lines):
+        used_chars += len(line) + 1
+        used_tokens += estimate_tokens(line) + 1
+        if used_chars > chars or (tokens is not None
+                                  and used_tokens > tokens):
+            if index:
+                return lines[:index], ""
+            cut = line[:max(80, chars)]
+            while tokens is not None and len(cut) > 80 \
+                    and estimate_tokens(cut) > tokens:
+                cut = cut[:len(cut) * 4 // 5]
+            return [cut], " | this line is cut: {} of {} characters".format(
+                len(cut) - 7, len(line) - 7)
+    return lines, ""
+
+
+# ---------------------------------------------------- what the model has seen
+
+def _seen_key(abs_path):
+    return os.path.normcase(os.path.abspath(abs_path))
+
+
+def _digest(data):
+    return hashlib.sha1(data).hexdigest()
+
+
+def _note_shown(ctx, abs_path, data, total, first, last):
+    """Lines first..last of a file that has these bytes were shown."""
+    key, digest = _seen_key(abs_path), _digest(data)
+    entry = ctx.seen_files.get(key)
+    if entry is None or entry["digest"] != digest:
+        entry = ctx.seen_files[key] = {"digest": digest, "shown": []}
+    entry["total"] = total
+    spans = []
+    for begin, end in sorted(entry["shown"] + [[first, last]]):
+        if spans and begin <= spans[-1][1] + 1:
+            spans[-1][1] = max(spans[-1][1], end)
+        else:
+            spans.append([begin, end])
+    entry["shown"] = spans
+
+
+def _seen_whole(entry):
+    return entry["total"] == 0 or (entry["shown"][:1] or [[2, 0]])[0][0] <= 1 \
+        and entry["shown"][0][1] >= entry["total"]
+
+
+def _note_own_edit(ctx, abs_path, before, after, total):
+    """This run changed parts of a file it knew. A change someone else made
+    in between stays unknown to it."""
+    entry = ctx.seen_files.get(_seen_key(abs_path))
+    if entry is None or entry["digest"] != _digest(before):
+        ctx.seen_files.pop(_seen_key(abs_path), None)
+    elif _seen_whole(entry):
+        entry.update(digest=_digest(after), total=total, shown=[[1, total]])
+    else:
+        entry.update(digest=_digest(after), total=max(
+            total, entry["shown"][-1][1] + 1 if entry["shown"] else 1))
+
+
+def _changed_since_seen(ctx, abs_path, data):
+    entry = ctx.seen_files.get(_seen_key(abs_path))
+    return entry is not None and entry["digest"] != _digest(data)
+
+
+def _check_overwrite(ctx, abs_path, data):
+    """Refuse to replace a whole file whose content the model does not know:
+    the text it sends would silently drop what is in there."""
+    rel, entry = _rel(ctx, abs_path), ctx.seen_files.get(_seen_key(abs_path))
+    if entry is None:
+        raise ToolFailure(
+            "nothing was written: {} already exists and you have not read "
+            "it. Read it with read_file first, or change a part of it with "
+            "edit_file.".format(rel))
+    if entry["digest"] != _digest(data):
+        raise ToolFailure(
+            "nothing was written: {} has changed since you last saw it (the "
+            "user or a command changed it). Read it again and keep those "
+            "changes.".format(rel))
+    if not _seen_whole(entry):
+        raise ToolFailure(
+            "nothing was written: you have seen only lines {} of the {} in "
+            "{}, and the rest would be lost. Change a part of it with "
+            "edit_file, or read the other lines first.".format(
+                ", ".join("{}-{}".format(*span) for span in entry["shown"]),
+                entry["total"], rel))
+
+
+# "// ... rest of the code unchanged" where that code should stand.
+_LEFT_OUT = r"(?:rest|remain\w*|existing|unchanged|previous|same as|other|" \
+            r"기존|나머지|이하|이전)"
+_PLACEHOLDER_RE = re.compile(
+    r"^\s*(?:(?://|#|/\*+|<!--|--|\*|\{/\*)\s*)?(?:\.{3}|\u2026)\s*[(\[]?\s*"
+    r"(?:the\s+|your\s+)?" + _LEFT_OUT + r"\b.*$"
+    r"|^\s*(?://|#|/\*+|<!--|--|\*|\{/\*)\s*[(\[]?\s*(?:the\s+|your\s+)?"
+    + _LEFT_OUT + r"\b[^\n]{0,80}(?:\.{3}|\u2026)\s*[)\]]?\s*"
+    r"(?:\*/\}?|-->)?\s*$", re.IGNORECASE)
+
+
+def _check_placeholder(path, new, old):
+    """Refuse text with a line that stands for code instead of being it."""
+    if path.lower().endswith(DOCUMENT_SUFFIXES):
+        return
+    known = {line.strip() for line in old.splitlines()}
+    for number, line in enumerate(new.splitlines(), 1):
+        if _PLACEHOLDER_RE.match(line) and line.strip() not in known:
+            raise ToolFailure(
+                "nothing was written: line {} of the text is {!r}. The text "
+                "is stored as it is, so the code this stands for would be "
+                "gone. Write that code out, or change only the part that "
+                "differs with edit_file.".format(number, line.strip()[:80]))
 
 
 @tool("list_files",
@@ -429,18 +607,25 @@ def write_file(ctx, path, content, repo=None):
     existed = os.path.exists(abs_path)
     codec, bom = "utf-8", b""
     if existed:
-        # Keep the encoding and line endings the file already uses.
+        with open(abs_path, "rb") as fh:
+            old = fh.read()
+        old_text = ""
         try:
-            with open(abs_path, "rb") as fh:
-                old_text, codec, bom = _decode_text(fh.read(), ctx)
+            # Keep the encoding and line endings the file already uses.
+            old_text, codec, bom = _decode_text(old, ctx)
             if old_text:
                 content = _with_newline(content, _dominant_newline(old_text))
-        except (OSError, UndecodableText):
+        except UndecodableText:
             pass
+        if old.strip():
+            _check_overwrite(ctx, abs_path, old)
+            _check_placeholder(abs_path, content, old_text)
     data = _encode_text(content, codec, bom, "content")
     with open(abs_path, "wb") as fh:
         fh.write(data)
     _note_written(ctx, abs_path)
+    total = len(content.splitlines())
+    _note_shown(ctx, abs_path, data, total, 1, total)
     action = "overwrote" if existed else "created"
     return "{} {} ({} bytes)".format(action, _rel(ctx, abs_path), len(data))
 
@@ -503,12 +688,14 @@ def edit_file(ctx, path, old_string, new_string, replace_all=False, repo=None):
                 "would be there twice. Put all the text you are replacing "
                 "into old_string, or leave the part that stays out of "
                 "new_string.".format(*repeated))
+    _check_placeholder(abs_path, new, text)
     new_text = text.replace(old, new) if replace_all \
         else text.replace(old, new, 1)
     data = _encode_text(new_text, codec, bom, "new_string")
     with open(abs_path, "wb") as fh:
         fh.write(data)
     _note_written(ctx, abs_path)
+    _note_own_edit(ctx, abs_path, raw, data, len(new_text.splitlines()))
     n = count if replace_all else 1
     return "edited {} ({} replacement(s)); {} -> {} chars".format(
         _rel(ctx, abs_path), n, len(text), len(new_text))
@@ -743,6 +930,11 @@ def edit_lines(ctx, path, edits, repo=None):
             "the last edit_lines call added or removed lines in {}, so the "
             "line numbers you have are out of date. Read it with read_file, "
             "then send the edits with the numbers shown there.".format(rel))
+    if _changed_since_seen(ctx, abs_path, raw):
+        raise ToolFailure(
+            "nothing was changed: {} has changed since you last saw it (the "
+            "user or a command changed it), so the line numbers you have may "
+            "be out of date. Read it again, then send the edits.".format(rel))
     # Every edit is checked before any is applied: the numbers refer to one
     # listing of the file, so a call that is partly wrong changes nothing.
     wanted, faults = check_line_edits(edits, total)
@@ -763,6 +955,7 @@ def edit_lines(ctx, path, edits, repo=None):
     with open(abs_path, "wb") as fh:
         fh.write(data)
     _note_written(ctx, abs_path)
+    _note_own_edit(ctx, abs_path, raw, data, len(new_text.splitlines()))
     if renumbered:
         # The file is not listed again here: most reviews end with this
         # call, and a second copy of the document would be read for nothing.
@@ -793,6 +986,11 @@ def withheld_variables(environ=None):
 
 
 def run_command_internal(ctx, command, timeout_sec=None):
+    if IS_WINDOWS and "\n" in command.strip():
+        return ("ERROR: nothing was run. cmd.exe runs only the first line of "
+                "a command and drops the rest without a word. Put the steps "
+                "on one line joined with &&, or write them to a script file "
+                "and run that.")
     pol = getattr(ctx, "policy", None)
     if pol is not None:
         decision = pol.check(command)
@@ -803,6 +1001,12 @@ def run_command_internal(ctx, command, timeout_sec=None):
             if not pol.approve(command):
                 return ("ERROR: command requires operator approval [{}] and "
                         "was not granted. Continue without it.".format(decision.reason))
+    return _execute(ctx, command, timeout_sec, _room(ctx))
+
+
+def _execute(ctx, command, timeout_sec, room):
+    """Run a shell command line, or a program given as a list, and report
+    its exit code and as much of its output as the room allows."""
     budget = (getattr(ctx, "default_command_timeout", DEFAULT_COMMAND_TIMEOUT)
               if timeout_sec is None else int(timeout_sec))
     budget = max(1, min(budget, MAX_COMMAND_TIMEOUT))
@@ -821,15 +1025,51 @@ def run_command_internal(ctx, command, timeout_sec=None):
         return "ERROR: failed to spawn shell: {}".format(exc)
     stdout = _decode_output(out)
     stderr = _decode_output(err)
-    if code is None:
-        parts = ["exit_code: TIMEOUT (killed after {}s)".format(budget)]
-    else:
-        parts = ["exit_code: {}".format(code)]
-    if stdout.strip():
-        parts.append("--- stdout ---\n" + stdout.rstrip())
-    if stderr.strip():
-        parts.append("--- stderr ---\n" + stderr.rstrip())
+    parts = ["exit_code: TIMEOUT (killed after {}s)".format(budget)
+             if code is None else "exit_code: {}".format(code)]
+    streams = [(name, text.rstrip()) for name, text in
+               (("stdout", stdout), ("stderr", stderr)) if text.strip()]
+    for (name, text), share in zip(streams, _shares(
+            [text for _, text in streams], room)):
+        parts.append("--- {} ---\n{}".format(name, _both_ends(text, share)))
     return "\n".join(parts)
+
+
+def _shares(texts, room):
+    """Split a room between the outputs of one command: each may have half,
+    and what one does not need goes to the other."""
+    def split(sizes, total):
+        if len(sizes) < 2 or sum(sizes) <= total:
+            return [total] * len(sizes)
+        first = min(sizes[0], max(total // 2, total - sizes[1]))
+        return [first, total - first]
+    chars = split([len(text) for text in texts], room[0] - 100)
+    tokens = [None] * len(texts) if room[1] is None else split(
+        [estimate_tokens(text) for text in texts], room[1] - 40)
+    return list(zip(chars, tokens))
+
+
+GATE_FAILED = ("TEST GATE FAILED - do NOT call task_complete again until "
+               "these verification commands pass:\n\n")
+GATE_CHARS = 8000
+
+
+def failed_checks(ctx, commands):
+    """Run verification commands. None when all pass, else what the model
+    is told: the output of those that did not, down to its last lines."""
+    results = [(command, run_command_internal(ctx, command))
+               for command in commands]
+    failed = [out for _, out in results
+              if out.splitlines()[0] != "exit_code: 0"]
+    if not failed:
+        return None
+    chars, tokens = _room(ctx)
+    chars = (min(chars, GATE_CHARS) - 300) // len(failed)
+    tokens = None if tokens is None else max(60, tokens - 120) // len(failed)
+    return GATE_FAILED + "\n\n".join(
+        "$ {}\n{}".format(command, _both_ends(out, (chars, tokens))
+                          if out in failed else "exit_code: 0")
+        for command, out in results)
 
 
 def _kill_tree(proc):
@@ -849,10 +1089,11 @@ def _kill_tree(proc):
 
 
 def _run_shell(command, cwd, env, timeout):
-    """Run through the shell; returns (exit code or None on timeout, out, err)."""
+    """Run a command line through the shell, or a list without one; returns
+    (exit code or None on timeout, out, err)."""
     extra = {} if IS_WINDOWS else {"start_new_session": True}
     proc = subprocess.Popen(
-        command, shell=True, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        command, shell=isinstance(command, str), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, **extra)
     try:
         out, err = proc.communicate(timeout=timeout)
@@ -887,13 +1128,21 @@ def _run_shell(command, cwd, env, timeout):
 def run_command(ctx, command, timeout_sec=None):
     if not isinstance(command, str) or not command.strip():
         raise ToolFailure("command must be a non-empty string")
-    return run_command_internal(ctx, command, timeout_sec)
+    try:
+        return run_command_internal(ctx, command, timeout_sec)
+    finally:
+        # The command may have written source files: look at the tree again
+        # before the next answer from the index.
+        for index in getattr(getattr(ctx, "explore", None),
+                             "indexes", {}).values():
+            index.checked = float("-inf")
 
 
-def _git_cmd(ctx, args, repo=None):
+def _git_cmd(ctx, *args, repo=None, room=None):
+    """Run git itself, not whatever the working directory calls git."""
     root = ctx.sandbox.resolve(".", must_exist=True, repo=repo)
-    return run_command_internal(
-        ctx, 'git -C "{}" --no-pager {}'.format(root, args))
+    return _execute(ctx, [git_path(), "-C", root, "--no-pager"] + list(args),
+                    None, room or _room(ctx))
 
 
 @tool("git_status",
@@ -904,6 +1153,9 @@ def _git_cmd(ctx, args, repo=None):
       })
 def git_status(ctx, repo=None):
     return _git_cmd(ctx, "status", repo=repo)
+
+
+NEW_FILES_SHOWN = 40
 
 
 @tool("git_diff",
@@ -917,7 +1169,27 @@ def git_status(ctx, repo=None):
           },
       })
 def git_diff(ctx, staged=False, repo=None):
-    return _git_cmd(ctx, "diff --cached" if staged else "diff", repo=repo)
+    if staged:
+        return _git_cmd(ctx, "diff", "--cached", repo=repo)
+    # A file git does not track yet is in no diff.
+    root = ctx.sandbox.resolve(".", must_exist=True, repo=repo)
+    note = ""
+    try:
+        code, out, _err = _run_shell(
+            [git_path(), "-C", root, "ls-files", "--others",
+             "--exclude-standard", "-z"], root, dict(os.environ), 15)
+        new = [name for name in _decode_output(out).split("\0") if name]
+        if code == 0 and new:
+            note = "\n--- new files, not in the diff (read_file shows them) " \
+                   "---\n" + "\n".join(new[:NEW_FILES_SHOWN])
+            if len(new) > NEW_FILES_SHOWN:
+                note += "\n[and {} more]".format(len(new) - NEW_FILES_SHOWN)
+    except OSError:
+        pass
+    chars, tokens = _room(ctx)
+    note = _both_ends(note, (chars // 3, tokens and tokens // 3))
+    return _git_cmd(ctx, "diff", repo=repo, room=(
+        chars - len(note), tokens and tokens - estimate_tokens(note))) + note
 
 
 @tool("task_complete",

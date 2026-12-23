@@ -12,6 +12,8 @@ class AllModelsFailedError(ProviderError):
             lines.append("  - {}: {}".format(model, str(error)[:300]))
         super().__init__("\n".join(lines))
         self.attempts = attempts
+        self.overflow = any(getattr(error, "overflow", False)
+                            for _, error in attempts)
 
 
 class ModelRouter:
@@ -69,7 +71,8 @@ class ModelRouter:
                     return result
                 except Exception as exc:
                     attempts.append((candidate, exc))
-                    self._failed_at[candidate] = time.time()
+                    if not getattr(exc, "overflow", False):
+                        self._failed_at[candidate] = time.time()
                     last_index = index < len(candidates) - 1
                     will_fallback = last_index or retry < self.per_model_retries - 1
                     self.log("  [router] {} failed: {}{}".format(

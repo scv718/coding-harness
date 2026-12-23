@@ -25,11 +25,14 @@ from harness.loop import AgentLoop
 from harness.pipeline import _parse_verdict, run_pipeline
 from harness.policy import CommandPolicy
 from harness.profile import Profile
-from harness.providers import (ChatResult, ProviderError, ToolCall,
-                               build_provider)
+from harness.providers import (ChatResult, OpenAICompatProvider,
+                               ProviderError, ToolCall, build_provider,
+                               split_thinking)
 from harness.router import ModelRouter
 from harness.sandbox import Sandbox, SandboxViolation
-from harness.tools import ToolContext, dispatch_tool, get_tool_specs
+from harness.textcalls import recover_tool_calls
+from harness.tools import (ToolContext, dispatch_tool, failed_checks,
+                           get_tool_specs)
 from harness.agents import (AgentSpec, ContextPolicy, InteractiveCompletionPolicy,
                             TaskCompletePolicy, get_spec, register_spec,
                             spec_names)
@@ -256,8 +259,8 @@ def scenario_error_recovery_and_caps(base):
         report(name, result.success, "status={}".format(result.status))
         flat = [m for turn in provider.chat_calls for m in turn]
         contents = [m.get("content", "") for m in flat if m.get("role") == "tool"]
-        truncated = [c for c in contents if "truncated" in c]
-        report("  oversized tool output truncated", bool(truncated))
+        report("  no tool result goes over the limit",
+               max(len(c) for c in contents) <= ctx.max_output_chars)
         bad_edit = [c for c in contents if "old_string not found" in c]
         unknown = [c for c in contents if "unknown tool" in c]
         missing = [c for c in contents if "file not found" in c]
@@ -498,9 +501,21 @@ def scenario_policy(base):
             ("cd .. && cp a b", "denied"),
             ("cp {} app.py".format(outside), "ok"),
             ("mkdir sub && cd sub && cp ../app.py .", "ok"),
+            ("find . -name '*.pyc' -delete", "ask"),
+            ("mvn -q clean install", "ok"),
+            ('pytest -k "rm or add"', "ok"),
+            ('pytest -k "a" && rm app.py', "ask"),
+            ('pytest "$(rm app.py)"', "ask"),
         ) if judged(command) != expected]
         report("  git options, variables and copies do not get around it",
                not wrong, str(wrong) if wrong else "")
+
+        allowed = CommandPolicy("deny", sandbox.root, allow=["pip install"])
+        report("  a command approved beforehand covers its arguments, not "
+               "what follows it",
+               allowed.approve("pip install -r requirements.txt")
+               and not allowed.approve("pip install x && rm app.py")
+               and not allowed.approve("pip uninstall x"))
 
         with mock.patch.dict(os.environ, {"CUSTOM_API_KEY": "k-123",
                                           "GITHUB_PAT": "k-123",
@@ -752,6 +767,19 @@ def scenario_pipeline(base):
                and [m["content"].split()[0] for m in outcome.transcript
                     if m.get("role") == "phase"] ==
                ["planner", "implementer", "reviewer"])
+
+        done = assistant(tool_calls=[call("task_complete",
+                                          {"summary": "done"}, "q1")])
+        again = FakeProvider([
+            assistant(content="PLAN: use Decimal"), done,
+            assistant(content="VERDICT: CHANGES_REQUIRED\n1. rounding"), done,
+            assistant(content="VERDICT: LGTM")])
+        outcome = run_pipeline(again, role_models, ctx, "fix the bug",
+                               quiet=True, review_rounds=1)
+        rework = again.chat_calls[3][1]["content"]
+        report("  the second attempt has the plan and the objections",
+               outcome.success and "use Decimal" in rework
+               and "1. rounding" in rework)
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -1187,6 +1215,137 @@ def scenario_one_reply(base):
         return False
 
 
+def scenario_what_is_shown(base):
+    name = "reading and running show what they say they show"
+    try:
+        repo = make_sample_repo(base)
+        ctx = ToolContext(Sandbox(repo))
+        long_file = os.path.join(repo, "long.py")
+        with open(long_file, "w", encoding="utf-8") as fh:
+            fh.writelines("value_{} = {!r}\n".format(i, "x" * 40)
+                          for i in range(1, 901))
+        offset, seen = 1, []
+        while offset:
+            out = dispatch_tool(ctx, "read_file",
+                                {"path": "long.py", "offset": offset})
+            seen += [int(line[:5]) for line in out.splitlines()[1:]
+                     if line[:5].strip().isdigit()]
+            more = out.rpartition("offset=")[2].rstrip("]")
+            offset = int(more) if more.isdigit() else 0
+        report(name + ": no line is skipped",
+               seen == list(range(1, 901)), "{} lines".format(len(seen)))
+
+        def write(content):
+            return dispatch_tool(ctx, "write_file", {"path": "long.py",
+                                                     "content": content})
+        dispatch_tool(ctx, "read_file", {"path": "app.py"})
+        with open(os.path.join(repo, "app.py"), "a", encoding="utf-8") as fh:
+            fh.write("# added by the user\n")
+        stale = dispatch_tool(ctx, "write_file", {"path": "app.py",
+                                                  "content": "x = 1\n"})
+        left_out = write("a = 1\n# ... rest of the code unchanged ...\n")
+        ctx.seen_files.clear()
+        dispatch_tool(ctx, "read_file", {"path": "long.py", "limit": 10})
+        report("  a file is not overwritten with parts of it unknown or "
+               "left out",
+               stale.startswith("ERROR") and left_out.startswith("ERROR")
+               and write("a = 1\n").startswith("ERROR")
+               and os.path.getsize(long_file) > 900 * 40)
+
+        script = os.path.join(repo, "noisy.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write("print('ok line\\n' * 4000 + 'the reason')\n"
+                     "raise SystemExit(1)\n")
+        gate = failed_checks(ctx, ['"{}" noisy.py'.format(sys.executable)])
+        report("  the end of a failing command's output is kept",
+               gate is not None and "the reason" in gate
+               and len(gate) < 9000)
+        two = dispatch_tool(ctx, "run_command",
+                            {"command": "echo one\necho two"})
+        report("  a command of several lines runs whole or not at all",
+               ("one" in two and "two" in two) if os.name != "nt"
+               else two.startswith("ERROR"), two[:60])
+
+        with open(os.path.join(repo, "git.bat"), "w") as fh:
+            fh.write("@echo not git\n")
+        diff = dispatch_tool(ctx, "git_diff", {})
+        report("  git_diff comes from git and names the new files",
+               "+# added by the user" in diff and "noisy.py" in diff
+               and "not git" not in diff, _brief(diff))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_unfinished_replies(base):
+    name = "a conversation the server calls too long is shortened"
+    try:
+        class NoSummary(FakeProvider):
+            def chat(self, *, messages, **options):
+                if messages[0]["content"].startswith("You compress"):
+                    return assistant(content="")
+                return super().chat(messages=messages, **options)
+
+        def run(steps, completion_policy=None, provider_class=FakeProvider,
+                **options):
+            ctx = ToolContext(Sandbox(make_sample_repo(base)))
+            provider = provider_class(steps)
+            loop = AgentLoop(provider, "fake/model", ctx, quiet=True,
+                             completion_policy=completion_policy, **options)
+            return loop.run("the task"), provider, loop
+
+        def use(tool, arguments, n):
+            return assistant(tool_calls=[call(tool, arguments,
+                                              "u{}".format(n))])
+        looks = [use("list_files", {"glob": "*.{}".format(i)}, i)
+                 for i in range(6)]
+        end = use("task_complete", {"summary": "ok"}, 99)
+        too_long = ProviderError("HTTP 400")
+        too_long.overflow = True
+        result, provider, loop = run(
+            looks + [too_long, assistant(content="GOAL: s"), end])
+        report(name, result.success and result.compactions == 1
+               and "GOAL: s" in str(provider.chat_calls[-1]),
+               "status={} compactions={}".format(result.status,
+                                                 result.compactions))
+
+        write = use("write_file", {"path": "new.py", "content": "x = 1\n"}, 50)
+        result, provider, _loop = run(
+            [write] + looks + [end], provider_class=NoSummary,
+            compact_chars=400, keep_messages=4)
+        report("  without a summary the list of calls takes its place",
+               result.success and result.compactions >= 1
+               and "Files written: new.py" in str(provider.chat_calls[-1]),
+               "compactions={}".format(result.compactions))
+
+        cut = assistant(content="1. first, then")
+        cut.finish_reason = "length"
+        result, _provider, _loop = run([cut, assistant(content="whole plan")],
+                                       get_spec("planner").completion)
+        report("  an answer cut off at its limit is asked for again",
+               result.final_text == "whole plan", result.final_text)
+
+        result, _provider, _loop = run(
+            [write] + [assistant(content="All done.")] * 3)
+        report("  work reported in words ends as completed",
+               result.success and result.final_text == "All done.",
+               result.status)
+
+        result, _provider, _loop = run([
+            use(tool, {"path": path}, 2 * i + j) for i in range(5)
+            for j, (tool, path) in enumerate((("read_file", "app.py"),
+                                              ("list_files", ".")))])
+        report("  two calls taking turns are a loop too",
+               result.status == "tool_loop_stalled"
+               and result.turns_used == 6,
+               "{} after {}".format(result.status, result.turns_used))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
 def scenario_resume_rules(base):
     name = "resume: a spent turn limit is given again"
     try:
@@ -1569,9 +1728,16 @@ def scenario_custom_provider(base):
                 seen["path"] = self.path
                 seen["auth"] = self.headers.get("Authorization")
                 seen["model"] = json.loads(self.rfile.read(length)).get("model")
-                body = json.dumps({"choices": [{"message": {
-                    "role": "assistant", "content": "pong"}}]}).encode("utf-8")
-                self.send_response(200)
+                seen["requests"] = seen.get("requests", 0) + 1
+                status, answer = {
+                    "too-long": (400, {"error": {
+                        "code": "context_length_exceeded"}}),
+                    "no-money": (429, {"error": {
+                        "code": "insufficient_quota"}}),
+                }.get(seen["model"], (200, {"choices": [{"message": {
+                    "role": "assistant", "content": "pong"}}]}))
+                body = json.dumps(answer).encode("utf-8")
+                self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -1591,12 +1757,27 @@ def scenario_custom_provider(base):
                 result = provider.chat(
                     model="local-model",
                     messages=[{"role": "user", "content": "ping"}])
+                report(name, result.content == "pong"
+                       and seen.get("auth") is None
+                       and seen.get("path") == "/v1/chat/completions"
+                       and seen.get("model") == "local-model",
+                       "seen={}".format(seen))
+                provider.cfg.max_retries = 1
+                provider.cfg.backoff_initial = 0.01
+                seen["requests"], failed = 0, {}
+                for model in ("too-long", "no-money"):
+                    try:
+                        provider.chat(model=model, messages=[])
+                    except ProviderError as exc:
+                        failed[model] = exc.overflow
+                report("  too long and out of quota are told apart from "
+                       "errors that waiting cures",
+                       failed == {"too-long": True, "no-money": False}
+                       and seen["requests"] == 2,
+                       "{} requests={}".format(failed, seen["requests"]))
         finally:
             server.shutdown()
             server.server_close()
-        report(name, result.content == "pong" and seen.get("auth") is None
-               and seen.get("path") == "/v1/chat/completions"
-               and seen.get("model") == "local-model", "seen={}".format(seen))
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -2931,7 +3112,7 @@ def scenario_num_ctx_compaction(base):
                    if m.get("role") == "tool"]
         report(name, result.success and result.compactions >= 1
                and loop.messages[1]["content"].startswith("notes.md")
-               and any("cut to fit" in r for r in results),
+               and all(loop.meter.fit_result(r) == r for r in results),
                "status={} compactions={}".format(
                    result.status, result.compactions))
         explicit, _ = run(num_ctx=4096, compact_chars=240000)
@@ -2977,6 +3158,26 @@ def scenario_text_tool_calls(base):
         report("  an unknown tool or arguments off the schema stay text",
                result.tool_events == 3,
                "tool_events={}".format(result.tool_events))
+
+        specs = get_tool_specs()
+        call_text = ("<function=read_file>\n<parameter=path>\napp.py\n"
+                     "</parameter>\n<parameter=limit>\n50\n</parameter>\n"
+                     "</function>")
+        report("  a call with one tag per parameter is read, one the model "
+               "only thinks about is not",
+               recover_tool_calls(call_text, specs)[0]
+               == [("read_file", {"path": "app.py", "limit": 50})]
+               and recover_tool_calls("<think>" + call_text + "</think>ok",
+                                      specs)[0] == []
+               and split_thinking("<think>" + call_text + "</think>\nok")
+               == ("ok", call_text))
+        broken = OpenAICompatProvider._parse({"choices": [{"message": {
+            "content": None, "tool_calls": [{"id": "b1", "function": {
+                "name": "read_file", "arguments": '{"path": "a'}}]}}]})
+        report("  arguments that are no JSON go back as JSON",
+               broken.tool_calls[0].parse_error and json.loads(
+                   broken.raw_assistant_message["tool_calls"][0]["function"][
+                       "arguments"]) == {})
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -3172,6 +3373,7 @@ def scenario_date_review(base):
         path = "output/report.md"
 
         def run(draft, *then):
+            shutil.rmtree(os.path.join(repo, "output"), ignore_errors=True)
             with FakeOllama([
                 ollama_reply(calls=[("read_file", {"path": "memo.txt"})]),
                 ollama_reply(calls=[("write_file", {"path": path,
@@ -3404,6 +3606,8 @@ def main():
         scenario_inbox(base)
         scenario_review_verdict(base)
         scenario_one_reply(base)
+        scenario_what_is_shown(base)
+        scenario_unfinished_replies(base)
         scenario_resume_rules(base)
         scenario_server_sessions(base)
         scenario_fold_meta_title(base)

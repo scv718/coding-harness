@@ -30,6 +30,7 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
 from harness.agents import get_spec          # noqa: E402
+from harness.gitpath import git_path          # noqa: E402
 from harness.runs import (append_event, emit_finished,  # noqa: E402
                           emit_started, fold)
 
@@ -57,7 +58,7 @@ class Conflict(Exception):
 class Config:
     def __init__(self, token, roots, runs_dir=None, allowed_models=None,
                  provider="openrouter", base_url=None, default_model=None,
-                 num_ctx=None, workspace=None):
+                 num_ctx=None, workspace=None, allow_commands=()):
         self.token = token
         # Where the models live is the operator's choice at server start; a
         # browser request can never point an agent at a different endpoint.
@@ -65,6 +66,7 @@ class Config:
         self.base_url = base_url
         self.num_ctx = num_ctx
         self.workspace = workspace
+        self.allow_commands = list(allow_commands or ())
         self.default_model = default_model
         self.roots = [os.path.normcase(os.path.realpath(r)) for r in roots]
         self.runs_dir = runs_dir or os.path.join(SCRIPT_DIR, "runs")
@@ -127,7 +129,7 @@ def git_diff_readonly(project, cfg):
 
     def run(args):
         try:
-            proc = subprocess.run(["git", "-C", real, "--no-pager"] + args,
+            proc = subprocess.run([git_path(), "-C", real, "--no-pager"] + args,
                                   capture_output=True, timeout=30)
             out = proc.stdout.decode("utf-8", errors="replace")
             err = proc.stderr.decode("utf-8", errors="replace")
@@ -252,6 +254,7 @@ def validate_spawn(payload, cfg):
         argv += ["--num-ctx", str(cfg.num_ctx)]
     if cfg.workspace:
         argv += ["--workspace", cfg.workspace]
+    argv += ["--allow-command=" + command for command in cfg.allow_commands]
     if fallbacks:
         argv += ["--fallback-models", ",".join(fallbacks)]
     if variant:
@@ -869,6 +872,10 @@ def main(argv=None):
     parser.add_argument("--base-url", default=None,
                         help="[custom] OpenAI-compatible base URL "
                              "(or CUSTOM_BASE_URL)")
+    parser.add_argument("--allow-command", action="append", default=[],
+                        metavar="COMMAND",
+                        help="command every session may run without asking "
+                             "(repeatable; see agent.py --allow-command)")
     parser.add_argument("--default-model", default=None,
                         help="model id pre-filled in the New Session form")
     parser.add_argument("--token", default=None,
@@ -891,6 +898,7 @@ def main(argv=None):
                  workspace=(os.path.abspath(args.workspace)
                             if args.workspace else None),
                  default_model=args.default_model,
+                 allow_commands=args.allow_command,
                  runs_dir=(os.path.abspath(args.runs_dir)
                            if args.runs_dir else None))
 

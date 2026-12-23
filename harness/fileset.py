@@ -8,10 +8,11 @@ a walk can neither loop nor leave the sandbox.
 import fnmatch
 import os
 import re
-import shutil
 import stat
 import subprocess
 import time
+
+from .gitpath import git_path
 
 GIT_TIMEOUT = 20
 IS_WINDOWS = os.name == "nt"
@@ -214,7 +215,8 @@ _git_ok = {}
 def _git(folder, args, timeout=GIT_TIMEOUT):
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
     extra = {"creationflags": 0x08000000} if IS_WINDOWS else {}
-    return subprocess.run(["git", "-C", folder] + args, capture_output=True,
+    return subprocess.run([git_path(), "-C", folder] + args,
+                          capture_output=True,
                           timeout=timeout, env=env,
                           stdin=subprocess.DEVNULL, **extra)
 
@@ -225,13 +227,11 @@ def git_usable(folder):
     of that repository (git would then call everything in it ignored)."""
     if folder in _git_ok:
         return _git_ok[folder]
-    ok = False
-    if shutil.which("git"):
-        try:
-            # 1 = not ignored, 0 = ignored, 128 = no repository here.
-            ok = _git(folder, ["check-ignore", "-q", "."]).returncode == 1
-        except (OSError, subprocess.SubprocessError):
-            ok = False
+    try:
+        # 1 = not ignored, 0 = ignored, 128 = no repository here.
+        ok = _git(folder, ["check-ignore", "-q", "."]).returncode == 1
+    except (OSError, subprocess.SubprocessError):
+        ok = False
     _git_ok[folder] = ok
     return ok
 

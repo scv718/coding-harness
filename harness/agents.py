@@ -13,8 +13,8 @@ from . import evidence
 from .loop import SYSTEM_PROMPT
 from .sandbox import SandboxViolation
 from .tools import (PLATFORM_NAME, SHELL_NAME, ToolFailure, UndecodableText,
-                    _decode_text, _rel, get_tool_specs, read_file,
-                    run_command_internal)
+                    _decode_text, _rel, failed_checks, get_tool_specs,
+                    show_file)
 
 
 CODING_SYSTEM_PROMPT = """You are a headless software-engineering agent working autonomously inside a fixed working directory on {platform}.
@@ -238,22 +238,10 @@ class TaskCompletePolicy:
                 return None
             if not getattr(profile, "enforce_tests", True):
                 return None
-            commands = profile.test_commands[:4]
+            commands = profile.test_commands
         if not self.enforce:
             return None
-        outputs = []
-        failed = False
-        for cmd in commands[:4]:
-            out = run_command_internal(tool_ctx, cmd)
-            outputs.append("$ {}\n{}".format(cmd, out))
-            first_line = out.splitlines()[0] if out else ""
-            if "exit_code: 0" not in first_line:
-                failed = True
-        if failed:
-            return ("TEST GATE FAILED - do NOT call task_complete again until "
-                    "these verification commands pass:\n\n" +
-                    "\n\n".join(o[:1500] for o in outputs))
-        return None
+        return failed_checks(tool_ctx, commands)
 
 
 class InteractiveCompletionPolicy:
@@ -361,7 +349,7 @@ def _numbered_drafts(tool_ctx, written):
     views = []
     for path in written:
         try:
-            views.append(read_file(tool_ctx, path))
+            views.append(show_file(tool_ctx, path))
         except (ToolFailure, SandboxViolation):
             return None
     text = "\n".join(views)
@@ -387,7 +375,7 @@ def _strange_dates(tool_ctx, written):
     shown = []
     for path in written:
         try:
-            read_file(tool_ctx, path)       # its line numbers are now known
+            show_file(tool_ctx, path)       # its line numbers are now known
             with open(os.path.join(tool_ctx.sandbox.root, path), "rb") as fh:
                 # Decoded as read_file does: a document kept in another
                 # encoding is checked as well.

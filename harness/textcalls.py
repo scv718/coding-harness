@@ -3,6 +3,7 @@
 Some models answer with the call as text instead of using the tool-call
 channel. A block is accepted only when it names a tool that was offered and
 its arguments satisfy that tool's schema; everything else stays plain text.
+What a model writes while thinking is never a call.
 """
 import ast
 import json
@@ -19,6 +20,21 @@ _GEMMA_RE = re.compile(
 _GEMMA_PAIR_RE = re.compile(
     r"([A-Za-z_]\w*)\s*:\s*(<escape>.*?<escape>|[^,{}]+)", re.DOTALL)
 _PREFIX_RE = re.compile(r"^\s*\[TOOL_CALLS\]\s*")
+_THINK_RE = re.compile(r"<(think|thinking)>.*?(?:</\1>|\Z)",
+                       re.DOTALL | re.IGNORECASE)
+# <invoke name="read_file"><parameter name="path">a.py</parameter></invoke>
+_INVOKE_RE = re.compile(
+    r"<invoke\s+name=[\"']([A-Za-z_][\w.-]*)[\"']\s*>(.*?)</invoke>", re.DOTALL)
+# One parameter each of that form and of <parameter=path>a.py</parameter>. A
+# value ends where the next parameter or the call ends, so it may itself hold
+# the closing tag.
+_PARAMETER_RE = re.compile(
+    r"\s*<parameter(?:=|\s+name=)[\"']?([\w.-]+)[\"']?\s*>(.*?)</parameter>"
+    r"\s*(?=<parameter[=\s]|\Z)", re.DOTALL)
+# [TOOL_CALLS]read_file[ARGS]{"path": "a.py"} and <|python_tag|>{"name": ...}
+_ARGS_RE = re.compile(
+    r"(?:\[TOOL_CALLS\])?\s*([A-Za-z_][\w.-]*)\s*\[ARGS\]\s*(?=\{)")
+_PYTHON_TAG_RE = re.compile(r"<\|python_tag\|>\s*(?=\{)")
 
 _NAME_KEYS = ("name", "tool", "tool_name")
 _ARG_KEYS = ("arguments", "parameters", "args", "input", "tool_input")
@@ -47,6 +63,28 @@ def matches_schema(arguments, schema):
         if check is not None and not check(value):
             return False
     return True
+
+
+def _fit_types(arguments, schema):
+    """Text formats carry every value as text: read "50" as the number and
+    "true" as the boolean the schema asks for. What does not read as the
+    declared type stays as it is and fails the schema check."""
+    properties = (schema or {}).get("properties") or {}
+    if not isinstance(arguments, dict):
+        return arguments
+    fitted = {}
+    for key, value in arguments.items():
+        kind = (properties.get(key) or {}).get("type")
+        if isinstance(value, str) and kind in _TYPES and kind != "string":
+            try:
+                parsed = json.loads(value.strip().lower() if kind == "boolean"
+                                    else value)
+            except ValueError:
+                parsed = value
+            if _TYPES[kind](parsed):
+                value = parsed
+        fitted[key] = value
+    return fitted
 
 
 def _calls_from_json(obj):
@@ -132,16 +170,61 @@ def _gemma_arguments(body):
     return arguments
 
 
+def _tag_arguments(body):
+    """The arguments inside a function or invoke tag: one JSON object, or
+    one tag per parameter. None when it is neither."""
+    try:
+        return json.loads(body.strip() or "{}")
+    except ValueError:
+        pass
+    arguments, end = {}, 0
+    match = _PARAMETER_RE.match(body)
+    while match:
+        value = match.group(2)
+        # The line breaks next to the tags belong to the format.
+        value = value[1:] if value.startswith("\n") else value
+        value = value[:-1] if value.endswith("\n") else value
+        arguments[match.group(1)] = value
+        end = match.end()
+        match = _PARAMETER_RE.match(body, end)
+    return arguments if arguments and not body[end:].strip() else None
+
+
+def _calls_from_tags(text):
+    calls = []
+    for pattern in (_FUNCTION_TAG_RE, _INVOKE_RE):
+        for match in pattern.finditer(text):
+            arguments = _tag_arguments(match.group(2))
+            if arguments is None:
+                return []
+            calls.append((match.group(1), arguments))
+    return calls
+
+
+def _json_at(text, start):
+    """(value, end) of the JSON value that starts there, or (None, start)."""
+    try:
+        return json.JSONDecoder().raw_decode(text, start)
+    except ValueError:
+        return None, start
+
+
 def _candidates(content):
     """Yield (format, span, [(name, arguments), ...]) for each call-like block."""
     for match in _TAG_RE.finditer(content):
-        yield "tag", match.span(), _calls_from_json_text(match.group(2).strip())
-    for match in _FUNCTION_TAG_RE.finditer(content):
-        try:
-            arguments = json.loads(match.group(2).strip() or "{}")
-        except ValueError:
-            continue
-        yield "tag", match.span(), [(match.group(1), arguments)]
+        body = match.group(2).strip()
+        yield "tag", match.span(), (_calls_from_json_text(body)
+                                    or _calls_from_tags(body))
+    for pattern in (_FUNCTION_TAG_RE, _INVOKE_RE):
+        for match in pattern.finditer(content):
+            yield "tag", match.span(), _calls_from_tags(match.group(0))
+    for match in _ARGS_RE.finditer(content):
+        arguments, end = _json_at(content, match.end())
+        yield "args", (match.start(), end), (
+            [(match.group(1), arguments)] if arguments is not None else [])
+    for match in _PYTHON_TAG_RE.finditer(content):
+        value, end = _json_at(content, match.end())
+        yield "python_tag", (match.start(), end), _calls_from_json(value)
     for match in _GEMMA_RE.finditer(content):
         arguments = _gemma_arguments(match.group(2))
         yield "gemma", match.span(), (
@@ -167,10 +250,14 @@ def recover_tool_calls(content, specs):
         return [], content, []
     schemas = {spec["name"]: spec.get("parameters") or {} for spec in specs}
     blocks, formats = [], []
+    thinking = [match.span() for match in _THINK_RE.finditer(content)]
     for fmt, span, calls in _candidates(content):
         if not calls or any(start < span[1] and span[0] < end
-                            for (start, end), _ in blocks):
+                            for (start, end), _ in blocks) \
+                or any(start <= span[0] < end for start, end in thinking):
             continue
+        calls = [(name, _fit_types(args, schemas.get(name)))
+                 for name, args in calls]
         if not all(name in schemas and matches_schema(args, schemas[name])
                    for name, args in calls):
             continue

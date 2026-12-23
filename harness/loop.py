@@ -8,11 +8,12 @@ import time
 import uuid
 
 from .context import ContextMeter, cut_to_tokens, estimate_tokens
+from .gitpath import git_path
 from .providers import ToolCall
 from .runs import _acquire_lock, _release_lock, save_json
 from .textcalls import recover_tool_calls
 from .tools import (PLATFORM_NAME, execute_tool, get_tool_specs,
-                    optional_tools, run_command_internal)
+                    failed_checks, optional_tools, shorten)
 
 SYSTEM_PROMPT = """You are an autonomous agent working inside a fixed working directory on {platform}.
 
@@ -27,14 +28,32 @@ Rules:
 DEFAULT_COMPACT_CHARS = 240000
 DEFAULT_KEEP_MESSAGES = 12
 TOOL_LOOP_STALL_THRESHOLD = 3
+STALL_CYCLE = 4             # longest round of calls recognised as a loop
+LENGTH_REPLIES = 2          # how often a reply cut at its limit is asked again
+SHORT_RESULT = 2000         # characters a tool result keeps when it must shrink
 
 COMPACTED_MARK = "[COMPACTED CONTEXT]"
+SUMMARY_FRAME = ("The earlier part of this session was summarized:",
+                 "Continue the task from here.")
 INSTRUCTION_MARK = "[USER INSTRUCTION] "
 
 INTERRUPTED_CALL_NOTE = ("ERROR: the run was interrupted before this tool call "
                          "finished. Its effect is unknown - inspect the current "
                          "state before retrying.")
 TIMEOUT_CALL_NOTE = "ERROR: not executed - the global timeout was reached."
+CUT_CALL_NOTE = ("ERROR: not executed - your reply reached its length limit, so "
+                 "the arguments of this call are incomplete. Send less at a "
+                 "time: write the first part of a long file with write_file "
+                 "and add the rest with edit_file, part by part.")
+CUT_REPLY = ("Your last reply reached its length limit and is incomplete. "
+             "Nothing in it was carried out. Go on in smaller steps: one tool "
+             "call per reply, and little text around it.")
+CUT_ANSWER = ("Your last reply reached its length limit and its end is missing. "
+              "Give the complete answer again, short enough to fit.")
+CUT_MARK = "\n\n[This reply was cut off at its length limit; its end is missing.]"
+REPEAT_NOTE = ("\n[HARNESS] Same call and same result as before. If nothing "
+               "changes, the run is stopped at the next repeat: do something "
+               "else, or finish.")
 
 _SANITIZE_ARG_KEYS = frozenset({"path", "query", "pattern", "glob", "dir", "directory",
                                 "search", "file_path", "filepath", "target"})
@@ -69,7 +88,8 @@ def _tool_sig(call):
 def changed_files(tool_ctx):
     try:
         proc = subprocess.run(
-            ["git", "-C", tool_ctx.sandbox.root, "status", "--porcelain"],
+            [git_path(), "-C", tool_ctx.sandbox.root, "status",
+             "--porcelain"],
             capture_output=True, text=True, timeout=15)
         return [ln for ln in proc.stdout.splitlines() if ln.strip()][:200]
     except Exception:
@@ -192,9 +212,9 @@ class AgentLoop:
         self.compactions = 0
         self.messages = []
         self._nudges = 0
-        self._last_call = None
-        self._repeats = 0
-        self._repeat_fingerprint = None
+        self._cut_replies = 0
+        self._recent = []       # [call and result, working tree or None]
+        self._ran_command = False
 
     def _emit(self, event):
         sink = getattr(self, "event_sink", None)
@@ -264,25 +284,29 @@ class AgentLoop:
             idx = step
         return (2 if keep_task else 1), idx
 
-    def maybe_compact(self, messages):
+    def maybe_compact(self, messages, force=False):
+        """Summarize the older messages when the conversation has outgrown
+        its limit, or at once when the server has said that it has."""
         if not self.enable_compaction:
             return False
         if self.compact_by_tokens:
             est, limit, unit = (self.meter.estimate(messages),
                                 self.meter.compact_tokens, "tokens")
-            if est <= limit:
+            if est <= limit and not force:
                 return False
             first, idx = self._window_split(messages, limit)
             fewest = 2      # one call and its result can already be large
         else:
             est, unit = self._estimate_chars(messages), "chars"
-            if est <= self.compact_chars \
-                    or len(messages) < self.keep_messages + 3:
+            if not force and (est <= self.compact_chars or
+                              len(messages) < self.keep_messages + 3):
                 return False
             # The task stays word for word unless it fills the window itself.
             first = 2 if self._estimate_chars(messages[:2]) \
                 <= self.compact_chars // 2 else 1
-            idx = max(2, len(messages) - self.keep_messages)
+            keep = min(self.keep_messages, len(messages) // 2) if force \
+                else self.keep_messages
+            idx = max(2, len(messages) - keep)
             while idx > 2 and messages[idx].get("role") == "tool":
                 idx -= 1
             fewest = 2
@@ -295,9 +319,8 @@ class AgentLoop:
             return False
         replacement = [{
             "role": "user",
-            "content": (COMPACTED_MARK + "\nThe earlier part of this session "
-                        "was summarized:\n\n" + summary +
-                        "\n\nContinue the task from here."),
+            "content": "{}\n{}\n\n{}\n\n{}".format(
+                COMPACTED_MARK, SUMMARY_FRAME[0], summary, SUMMARY_FRAME[1]),
         }]
         messages[:] = messages[:first] + replacement + tail
         self.compactions += 1
@@ -314,7 +337,10 @@ class AgentLoop:
         for index, m in enumerate(old[:2]):
             if m.get("role") == "user" and \
                     str(m.get("content")).startswith(COMPACTED_MARK):
-                earlier = str(m["content"])[len(COMPACTED_MARK):].strip()
+                earlier = str(m["content"])[len(COMPACTED_MARK):]
+                for line in SUMMARY_FRAME:
+                    earlier = earlier.replace(line, "", 1)
+                earlier = earlier.strip()
                 old = old[:index] + old[index + 1:]
                 break
         parts = []
@@ -334,23 +360,27 @@ class AgentLoop:
                 parts.append("[tool_result] " + content[:500])
             else:
                 parts.append("[{}] {}".format(role, content))
-        transcript = "\n".join(parts)
+        full = "\n".join(parts)
         cap = 30000
         if self.compact_by_tokens:
             # The summary request has to fit the same window.
             budget = int(self.meter.compact_tokens * 0.6 / self.meter.ratio)
             earlier = cut_to_tokens(earlier, budget // 2)
             budget -= estimate_tokens(earlier)
-            cap = min(cap, len(cut_to_tokens(transcript, budget)))
-        if len(transcript) > cap:
-            head = cap // 3
-            transcript = (transcript[:head]
-                          + "\n[... middle of the transcript omitted ...]\n"
-                          + transcript[len(transcript) - (cap - head):])
-        if earlier:
-            transcript = ("[SUMMARY OF WHAT CAME BEFORE - carry over what "
-                          "still matters]\n" + earlier +
-                          "\n\n[SINCE THEN]\n" + transcript)
+            cap = min(cap, len(cut_to_tokens(full, budget)))
+
+        def transcript(cap):
+            text = full
+            if len(text) > cap:
+                head = cap // 3
+                text = (text[:head]
+                        + "\n[... middle of the transcript omitted ...]\n"
+                        + text[len(text) - (cap - head):])
+            if earlier:
+                text = ("[SUMMARY OF WHAT CAME BEFORE - carry over what "
+                        "still matters]\n" + earlier +
+                        "\n\n[SINCE THEN]\n" + text)
+            return text
         sys_p = ("You compress agent transcripts. Output terse markdown "
                  "with exactly these sections: GOAL, FILES TOUCHED, KEY DECISIONS, "
                  "FACTS AND RULES LEARNED, FAILURES/BLOCKERS, TEST STATUS, "
@@ -358,18 +388,87 @@ class AgentLoop:
                  "Under FACTS AND RULES LEARNED keep what was read from files "
                  "and still matters for the rest of the work. Preserve exact "
                  "file paths, command names and error types. No padding.")
-        try:
-            res = self._chat(
-                messages=[{"role": "system", "content": sys_p},
-                          {"role": "user",
-                           "content": "Transcript to compress:\n\n" + transcript}],
-                temperature=0.0, max_tokens=1600)
+        reply = 1600
+        for _attempt in range(3):
+            try:
+                res = self._chat(
+                    messages=[{"role": "system", "content": sys_p},
+                              {"role": "user",
+                               "content": "Transcript to compress:\n\n" +
+                                          transcript(cap)}],
+                    temperature=0.0, max_tokens=reply)
+            except Exception as exc:
+                if getattr(exc, "overflow", False):
+                    cap //= 2           # the window is smaller than thought
+                    continue
+                self.log("  [compact] summarizer failed ({}); skipping".format(
+                    exc))
+                return None
             self._accumulate_usage(res.usage or {})
             text = (res.content or "").strip()
-            return text or None
-        except Exception as exc:
-            self.log("  [compact] summarizer failed ({}); skipping".format(exc))
-            return None
+            if text:
+                return text
+            # Nothing came back; a model that thinks first may have spent
+            # the whole reply on that.
+            reply, cap = 3200, cap // 2
+        self.log("  [compact] WARNING: the model wrote no summary; a list of "
+                 "the calls made takes its place")
+        self._emit({"type": "context_warning", "turn": self.turns_used,
+                    "message": "no summary could be made of the earlier part "
+                               "of the conversation; a list of the calls made "
+                               "takes its place",
+                    "num_ctx": self.num_ctx, "prompt_tokens": None})
+        return self._digest(old, earlier)
+
+    def _digest(self, old, earlier=""):
+        """What stands in for a summary the model did not write: the
+        conversation is over its limit, so the old messages go either way."""
+        lines = []
+        for m in old:
+            if m.get("role") == "user":
+                lines.append(str(m.get("content") or "")[:2000])
+            for call in m.get("tool_calls") or []:
+                fn = call.get("function") or {}
+                lines.append("- {}({})".format(
+                    fn.get("name"), str(fn.get("arguments"))[:100]))
+        wrote = ", ".join(self.tool_ctx.written_paths[-40:])
+        note = ("(No summary could be made. This is a list of what was done; "
+                "read files again where you need their content.)")
+        text = "\n".join(
+            [note] + (["Files written: " + wrote] if wrote else []) +
+            [line for line in earlier.splitlines() if line != note
+             and not line.startswith("Files written: ")][:60] + lines[-40:])
+        if self.meter is not None:
+            text = cut_to_tokens(text, self.meter.compact_tokens // 4)
+        return text[:8000]
+
+    def _make_room(self, messages, attempt):
+        """The server refused the conversation as too long. Shorten it and
+        say whether another try makes sense."""
+        size = self._estimate_chars(messages)
+        # The limit in use was too high; compact earlier from now on.
+        if self.compact_by_tokens:
+            self.meter.compact_tokens = max(256, min(
+                self.meter.compact_tokens,
+                int(self.meter.estimate(messages) * 0.75)))
+        else:
+            self.compact_chars = min(self.compact_chars, int(size * 0.75))
+        done = attempt == 1 and self.maybe_compact(messages, force=True)
+        if not done:
+            for m in messages:
+                content = m.get("content")
+                if m.get("role") == "tool" and isinstance(content, str) \
+                        and len(content) > SHORT_RESULT + 200:
+                    m["content"] = shorten(content, SHORT_RESULT)
+                    done = True
+        if done:
+            self.log("  [context] the conversation was too long for the "
+                     "model; shortened it and trying again")
+            self._emit({"type": "context_warning", "turn": self.turns_used,
+                        "message": "the server refused the conversation as "
+                                   "too long; it was shortened",
+                        "num_ctx": self.num_ctx, "prompt_tokens": None})
+        return done
 
     def drain_inbox(self):
         """Consume queued user messages atomically (lock-protected)."""
@@ -405,21 +504,30 @@ class AgentLoop:
         return messages
 
     def _is_stalled(self, sig, outcome):
-        """True once the same call keeps returning the same result while the
-        working tree stays unchanged."""
-        key = (sig, hash(outcome))
-        if key != self._last_call:
-            self._last_call = key
-            self._repeats = 1
-            return False
-        self._repeats += 1
-        if self._repeats < TOOL_LOOP_STALL_THRESHOLD - 1:
-            return False
-        fingerprint = workspace_fingerprint(self.tool_ctx)
-        stalled = (self._repeats >= TOOL_LOOP_STALL_THRESHOLD
-                   and fingerprint == self._repeat_fingerprint)
-        self._repeat_fingerprint = fingerprint
-        return stalled
+        """How far the run is in a loop: 0, 1 when the last call - or a short
+        round of calls, A B A B - has come a second time with the same
+        results, 2 once it has come three times and the working tree did not
+        change over the last round."""
+        recent = self._recent
+        recent.append([(sig, hash(outcome)), None])
+        del recent[:-STALL_CYCLE * TOOL_LOOP_STALL_THRESHOLD]
+        keys = [key for key, _ in recent]
+        level = 0
+        for size in range(1, STALL_CYCLE + 1):
+            rounds = 1
+            while keys[-size:] == keys[len(keys) - size * (rounds + 1):
+                                       len(keys) - size * rounds]:
+                rounds += 1
+            if rounds < TOOL_LOOP_STALL_THRESHOLD - 1:
+                continue
+            if recent[-1][1] is None:
+                recent[-1][1] = workspace_fingerprint(self.tool_ctx)
+            before = recent[-1 - size][1]
+            if rounds >= TOOL_LOOP_STALL_THRESHOLD \
+                    and before == recent[-1][1]:
+                return 2
+            level = 1
+        return level
 
     def _recover_text_calls(self, result, assistant_msg, specs, turn):
         """Turn tool calls the model wrote as reply text into real ones."""
@@ -472,19 +580,10 @@ class AgentLoop:
             return None
         if not getattr(profile, "enforce_tests", True):
             return None
-        outputs = []
-        failed = False
-        for cmd in profile.test_commands[:4]:
-            out = run_command_internal(self.tool_ctx, cmd)
-            outputs.append("$ {}\n{}".format(cmd, out))
-            first_line = out.splitlines()[0] if out else ""
-            if "exit_code: 0" not in first_line:
-                failed = True
-        if failed:
+        objection = failed_checks(self.tool_ctx, profile.test_commands)
+        if objection:
             self.log("  [gate] test gate FAILED; refusing task_complete")
-            return ("TEST GATE FAILED - do NOT call task_complete again until "
-                    "these verification commands pass:\n\n" +
-                    "\n\n".join(o[:1500] for o in outputs))
+            return objection
         self.log("  [gate] test gate passed ({})".format(
             ", ".join(profile.test_commands)))
         return None
@@ -509,6 +608,7 @@ class AgentLoop:
             "last_test_output": last_tool_output(messages),
             "read_files": list(self.tool_ctx.read_files),
             "written_paths": list(self.tool_ctx.written_paths),
+            "seen_files": self.tool_ctx.seen_files,
             "messages": messages,
         }
         for path in self.checkpoint_paths:
@@ -546,6 +646,8 @@ class AgentLoop:
                                             or [])
             self.tool_ctx.written_paths = list(
                 resume_state.get("written_paths") or [])
+            self.tool_ctx.seen_files = dict(resume_state.get("seen_files")
+                                            or {})
             self.log("[resume] continuing from checkpoint: {} turns used".format(
                 self.turns_used))
             if self.turns_used >= self.max_turns:
@@ -564,7 +666,10 @@ class AgentLoop:
                 {"role": "user", "content": task_text},
             ]
             task = task_text
+            # A new conversation has not seen what an earlier one read.
+            self.tool_ctx.seen_files = {}
         self.messages = messages
+        self.tool_ctx.meter = self.meter
 
         self.tool_ctx.deadline = deadline
         self.tool_ctx.task_text = task
@@ -586,6 +691,7 @@ class AgentLoop:
     def _run_turns(self, task, messages, deadline):
         status = "error"
         final_text = ""
+        refused = 0     # requests in a row the server called too long
 
         while True:
             left = deadline - time.time() if deadline is not None else None
@@ -613,7 +719,13 @@ class AgentLoop:
                     messages=messages, tools=specs,
                     temperature=self.temperature, max_tokens=self.max_tokens)
             except Exception as exc:
+                refused += 1
+                if getattr(exc, "overflow", False) and refused <= 2 \
+                        and self._make_room(messages, refused):
+                    self.turns_used -= 1
+                    continue
                 return "provider_error", "(provider failure: {})".format(exc)
+            refused = 0
             llm_ms = (time.time() - t_llm) * 1000.0
             self._accumulate_usage(result.usage)
             model_used = getattr(result, "model_used", None) or self.model
@@ -644,6 +756,19 @@ class AgentLoop:
             self.write_checkpoint(task, "running", messages)
 
             content = (result.content or "").strip()
+            # A reply that ran into its length limit is not a finished one.
+            cut_off = getattr(result, "finish_reason", None) == "length"
+            if cut_off and not result.tool_calls \
+                    and self._cut_replies < LENGTH_REPLIES \
+                    and self.turns_used < self.max_turns:
+                self._cut_replies += 1
+                self.log("  (reply cut off at its length limit; asking again)")
+                messages.append({"role": "user", "content":
+                                 CUT_ANSWER if self.text_completes
+                                 else CUT_REPLY})
+                continue
+            if not cut_off:
+                self._cut_replies = 0
             if not result.tool_calls:
                 if content and self.text_completes:
                     objection = self._answer_gate(content)
@@ -656,11 +781,24 @@ class AgentLoop:
                             objection[:80]))
                         continue
                     status = "completed"
-                    final_text = content
+                    final_text = content + (CUT_MARK if cut_off else "")
                     break
                 # 도구 없이 완료하려면 content 에 task_complete 명시가 있어야 한다.
                 # 그 외에는 파일/도구 변경을 강제하기 위해 리마인더 후 계속 진행.
                 wants_complete = bool(re.search(r"\btask_complete\b", content, re.IGNORECASE))
+                worked = bool(self.tool_ctx.written_paths) or self._ran_command
+                if worked and content and not cut_off and self._nudges >= 2:
+                    # Told twice how to finish or go on, it says in words that
+                    # it is done. The checks decide, as for task_complete.
+                    gate = self._test_gate()
+                    self._nudges = 0
+                    if gate is not None:
+                        messages.append({"role": "user", "content": gate})
+                    elif self.turns_used >= self.max_turns \
+                            or not self.pump_inbox(messages):
+                        self.log("  (finished without task_complete)")
+                        return "completed", content
+                    continue
                 if self._nudges < 4:
                     self._nudges += 1
                     if self.text_completes:
@@ -669,6 +807,11 @@ class AgentLoop:
                         hint = ("Your last message was empty. Either continue using the "
                                 "tools to actually modify files, or call the task_complete "
                                 "tool with a summary.")
+                    elif worked:
+                        hint = ("A reply in plain text does not end the run. If the "
+                                "task is done and verified, call the task_complete "
+                                "tool with a summary. Otherwise go on with the "
+                                "tools.")
                     elif wants_complete:
                         hint = ("You wrote 'task_complete' as text, but no files were "
                                 "changed and the task_complete tool was not called. Either "
@@ -694,7 +837,7 @@ class AgentLoop:
 
             self._nudges = 0
             completed_summary = None
-            stalled = False
+            stalled = 0
             counted = set()
             # task_complete speaks for everything else in the same reply, so
             # it is taken last and the checks see the finished work.
@@ -715,7 +858,11 @@ class AgentLoop:
                                "Available tools: {}".format(
                                    call.name,
                                    ", ".join(sorted(allowed)) or "(none)"))
+                elif cut_off and call.parse_error:
+                    outcome = CUT_CALL_NOTE
                 else:
+                    self._ran_command = self._ran_command \
+                        or call.name == "run_command"
                     outcome = execute_tool(self.tool_ctx, call)
                     if self.meter is not None:
                         outcome = self.meter.fit_result(outcome)
@@ -733,19 +880,23 @@ class AgentLoop:
                     if gate is not None:
                         outcome = gate
                         ok = False
+                # Repeats within one reply are one attempt, not several.
+                repeated = 0
+                if (sig, outcome) not in counted:
+                    counted.add((sig, outcome))
+                    repeated = self._is_stalled(sig, outcome)
+                    stalled = max(stalled, repeated)
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call.id,
                     "name": call.name,
-                    "content": outcome,
+                    "content": outcome + (REPEAT_NOTE if repeated == 1 and
+                                          call.name != "task_complete"
+                                          else ""),
                 })
                 if call.name == "task_complete" and ok:
                     args = call.arguments if isinstance(call.arguments, dict) else {}
                     completed_summary = str(args.get("summary") or "(no summary given)")
-                # Repeats within one reply are one attempt, not several.
-                if (sig, outcome) not in counted:
-                    counted.add((sig, outcome))
-                    stalled = self._is_stalled(sig, outcome) or stalled
             if status == "timeout":
                 close_dangling_tool_calls(messages, TIMEOUT_CALL_NOTE)
                 final_text = "(stopped: global timeout exceeded mid-tool)"
@@ -757,12 +908,12 @@ class AgentLoop:
                 status = "completed"
                 final_text = completed_summary
                 break
-            if stalled:
-                self.log("  (tool-loop guard: {} identical calls with no "
+            if stalled == 2:
+                self.log("  (tool-loop guard: the same calls {} times with no "
                          "change)".format(TOOL_LOOP_STALL_THRESHOLD))
                 status = "tool_loop_stalled"
-                final_text = ("(stopped: tool-loop stall detected - "
-                              "identical tool call {}x with no state change)".format(
+                final_text = ("(stopped: tool-loop stall detected - the same "
+                              "tool calls {}x with no state change)".format(
                                   TOOL_LOOP_STALL_THRESHOLD))
                 break
 

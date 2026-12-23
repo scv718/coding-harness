@@ -73,9 +73,13 @@ class ContextMeter:
         raw = self.overhead + sum(message_tokens(m) for m in messages)
         return int(raw * self.ratio)
 
+    def result_cap(self):
+        """What estimate_tokens may say of one tool result."""
+        return int(self.result_tokens / self.ratio)
+
     def fit_result(self, text):
         """Cut one tool result so it cannot crowd out the rest of the window."""
-        cap = int(self.result_tokens / self.ratio)
+        cap = self.result_cap()
         if estimate_tokens(text) <= cap:
             return text
         kept = cut_to_tokens(text, cap)

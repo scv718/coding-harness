@@ -24,6 +24,11 @@ class Profile:
         self.path = path
         self.test_commands = [str(c) for c in data.get("test_commands", [])
                               if str(c).strip()]
+        if os.name == "nt" and any("\n" in c.strip()
+                                   for c in self.test_commands):
+            raise ValueError("test_commands has an entry of several lines; "
+                             "cmd.exe would run only its first line. Make "
+                             "each line an entry of its own")
         self.rules_files = [str(f) for f in data.get("rules_files", [])]
         self.env = {str(k): str(v) for k, v in data.get("env", {}).items()}
         self.enforce_tests = bool(data.get("enforce_tests", True))

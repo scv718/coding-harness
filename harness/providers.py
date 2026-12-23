@@ -2,6 +2,7 @@
 import json
 import os
 import random
+import re
 import sys
 import time
 import urllib.error
@@ -10,7 +11,26 @@ import uuid
 
 
 class ProviderError(Exception):
-    pass
+    # The conversation did not fit the model's window; a shorter one may.
+    overflow = False
+
+
+class ContextOverflowError(ProviderError):
+    overflow = True
+
+
+# How servers say it: OpenAI, vLLM, llama.cpp, Anthropic-style, LM Studio,
+# Ollama and gateways in front of them.
+_OVERFLOW_RE = re.compile(
+    r"context_length_exceeded|maximum context length|context (?:length|window|"
+    r"size)[^.]{0,60}exceed|exceed[^.]{0,60}context (?:length|window|size)|"
+    r"(?:prompt|input|request) (?:is )?too (?:long|large)|too many tokens in|"
+    r"token count[^.]{0,60}exceed",
+    re.IGNORECASE)
+# Out of money or quota: a 429 that waiting does not cure.
+_SPENT_RE = re.compile(
+    r"insufficient_quota|exceeded your current quota|insufficient (?:credits|"
+    r"balance|funds)|billing", re.IGNORECASE)
 
 
 class RetriableProviderError(ProviderError):
@@ -31,11 +51,43 @@ class ChatResult:
 
 
 class ToolCall:
-    def __init__(self, call_id, name, arguments, parse_error=False):
+    def __init__(self, call_id, name, arguments, parse_error=False, raw=None):
         self.id = call_id
         self.name = name
         self.arguments = arguments
         self.parse_error = parse_error
+        self.raw = raw          # the arguments as sent, when unreadable
+
+
+_THINK_OPEN_RE = re.compile(r"\s*<(think|thinking)>", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"^[ \t]*</think(?:ing)?>[ \t]*$",
+                             re.IGNORECASE | re.MULTILINE)
+
+
+def split_thinking(text):
+    """(answer, thinking) of a reply that carries its reasoning in tags.
+
+    Only what stands in front of the answer is thinking. Some chat templates
+    write the opening tag themselves, so a reply may have just the closing
+    one, on a line of its own."""
+    if not isinstance(text, str) or "think" not in text.lower():
+        return text, ""
+    thinking = []
+    opened = _THINK_OPEN_RE.match(text)
+    while opened:
+        closing = re.compile("</{}>".format(opened.group(1)), re.IGNORECASE)
+        closed = closing.search(text, opened.end())
+        if closed is None:
+            return "", "".join(thinking) + text[opened.end():]
+        thinking.append(text[opened.end():closed.start()])
+        text = text[closed.end():].lstrip()
+        opened = _THINK_OPEN_RE.match(text)
+    if not thinking:
+        closed = _THINK_CLOSE_RE.search(text)
+        before = text[:closed.start()] if closed else ""
+        if closed and "<think" not in before.lower() and "```" not in before:
+            return text[closed.end():].lstrip(), before
+    return text, "".join(thinking)
 
 
 class ProviderConfig:
@@ -200,6 +252,11 @@ class OpenAICompatProvider:
                 detail = exc.read().decode("utf-8", errors="replace")[:2000]
             except OSError:
                 pass
+            if exc.code != 429 and _OVERFLOW_RE.search(detail):
+                raise ContextOverflowError("HTTP {}: {}".format(
+                    exc.code, detail))
+            if exc.code == 429 and _SPENT_RE.search(detail):
+                raise ProviderError("HTTP 429: {}".format(detail))
             if exc.code == 429 or 500 <= exc.code < 600:
                 retry_after = None
                 header_value = exc.headers.get("retry-after") if exc.headers else None
@@ -221,29 +278,29 @@ class OpenAICompatProvider:
     def _parse(data):
         choices = data.get("choices") or []
         if not choices:
-            raise ProviderError(
-                "provider returned no choices: {}".format(json.dumps(data)[:500]))
+            detail = json.dumps(data)[:500]     # gateways send errors as 200
+            raise (ContextOverflowError if _OVERFLOW_RE.search(detail)
+                   else ProviderError)(
+                "provider returned no choices: {}".format(detail))
         choice = choices[0]
-        msg = choice.get("message") or {}
+        msg = dict(choice.get("message") or {})
+        msg["content"], thinking = split_thinking(msg.get("content"))
         tool_calls = []
+        stored_calls = []
         for index, tc in enumerate(msg.get("tool_calls") or []):
             fn = tc.get("function") or {}
             raw_args = fn.get("arguments")
-            parse_error = False
-            if isinstance(raw_args, str):
-                try:
-                    args = json.loads(raw_args) if raw_args.strip() else {}
-                except json.JSONDecodeError:
-                    args = {}
-                    parse_error = True
-            elif isinstance(raw_args, dict):
-                args = raw_args
-            else:
-                args = {}
-                parse_error = True
+            args, parse_error = _parse_arguments(raw_args)
             call_id = tc.get("id") or "call_{}".format(index)
             tool_calls.append(ToolCall(call_id, fn.get("name") or "",
-                                       args, parse_error))
+                                       args, parse_error, raw=raw_args))
+            if parse_error or not raw_args:
+                # The call goes back with every later request, and a server
+                # that reads the arguments would refuse all of them.
+                tc = dict(tc, function=dict(fn, arguments="{}"))
+            stored_calls.append(tc)
+        if stored_calls:
+            msg["tool_calls"] = stored_calls
         usage = {}
         src_usage = data.get("usage")
         if isinstance(src_usage, dict):
@@ -254,13 +311,16 @@ class OpenAICompatProvider:
         for key in ("role", "content", "tool_calls"):
             if key in msg and msg[key] is not None:
                 raw_msg[key] = msg[key]
-        return ChatResult(
+        result = ChatResult(
             content=msg.get("content"),
             tool_calls=tool_calls,
             finish_reason=choice.get("finish_reason"),
             usage=usage,
             raw_assistant_message=raw_msg,
         )
+        if thinking:
+            result.thinking_chars = len(thinking)
+        return result
 
 
 def _parse_arguments(raw_args):
@@ -351,7 +411,8 @@ class OllamaProvider(OpenAICompatProvider):
             # pair each call with its result.
             call_id = tc.get("id") or "call_" + uuid.uuid4().hex[:12]
             name = fn.get("name") or ""
-            tool_calls.append(ToolCall(call_id, name, args, parse_error))
+            tool_calls.append(ToolCall(call_id, name, args, parse_error,
+                                       raw=fn.get("arguments")))
             stored_calls.append({
                 "id": call_id, "type": "function",
                 "function": {"name": name,
@@ -363,7 +424,7 @@ class OllamaProvider(OpenAICompatProvider):
                 usage[key] = data[source]
         if usage:
             usage["total_tokens"] = sum(usage.values())
-        content = msg.get("content") or ""
+        content, thinking = split_thinking(msg.get("content") or "")
         raw_msg = {"role": "assistant", "content": content}
         if stored_calls:
             raw_msg["tool_calls"] = stored_calls
@@ -376,5 +437,5 @@ class OllamaProvider(OpenAICompatProvider):
         )
         # Reasoning is not kept in the conversation; its size is, so a run
         # shows whether the model was thinking and how much.
-        result.thinking_chars = len(msg.get("thinking") or "")
+        result.thinking_chars = len(msg.get("thinking") or "") + len(thinking)
         return result
