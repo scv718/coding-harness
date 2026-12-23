@@ -147,6 +147,10 @@ def build_parser():
                         help="[writer] add items to the review checklist: "
                              "facts for the built-in set, or a file with "
                              "one item per line (repeatable)")
+    parser.add_argument("--date-review", action="store_true",
+                        help="[writer] instead of a review of the whole "
+                             "draft, send it back only when it has a date "
+                             "none of the sources has, naming those lines")
     parser.add_argument("--keep-draft", action="store_true",
                         help="[writer] keep the first draft under "
                              "<run dir>/draft/ before the review changes it")
@@ -205,6 +209,7 @@ def load_run_options(args, parser):
     for_writer = [flag for flag, on in (
         ("--patch-review", args.patch_review),
         ("--review-checks", args.review_checks),
+        ("--date-review", args.date_review),
         ("--keep-draft", args.keep_draft)) if on]
     asked = for_writer + [flag for flag, on in (
         ("--short-summary", args.short_summary),
@@ -228,7 +233,12 @@ def load_run_options(args, parser):
     options = {"short_summary": args.short_summary,
                "patch_review": args.patch_review,
                "guide": None, "checks": (),
+               "date_review": args.date_review,
                "explore": args.explore}
+    if args.date_review and (args.patch_review or args.review_checks):
+        parser.error("--date-review takes the place of the review that "
+                     "--patch-review and --review-checks change; use one or "
+                     "the other")
     if args.explore:
         try:
             spec_with_options(get_spec(args.agent), explore=args.explore)
@@ -267,6 +277,8 @@ def option_labels(args, options):
         labels.append("patch-review")
     if options.get("checks"):
         labels.append("review-checks")
+    if options.get("date_review"):
+        labels.append("date-review")
     if options.get("explore"):
         labels.append("explore={}".format(options["explore"]))
     if args.keep_draft:

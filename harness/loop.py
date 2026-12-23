@@ -478,6 +478,7 @@ class AgentLoop:
             "elapsed_seconds": round(time.time() - getattr(self, "started", time.time()), 1),
             "changed_files": changed_files(self.tool_ctx),
             "last_test_output": last_tool_output(messages),
+            "read_files": list(self.tool_ctx.read_files),
             "messages": messages,
         }
         try:
@@ -516,6 +517,8 @@ class AgentLoop:
             self.usage = dict(resume_state.get("usage") or {})
             self.tool_events = int(resume_state.get("tool_events") or 0)
             self.compactions = int(resume_state.get("compactions") or 0)
+            self.tool_ctx.read_files = list(resume_state.get("read_files")
+                                            or [])
             self.log("[resume] continuing from checkpoint: {} turns used".format(
                 self.turns_used))
             closed = close_dangling_tool_calls(messages, INTERRUPTED_CALL_NOTE)
@@ -531,6 +534,7 @@ class AgentLoop:
         self.messages = messages
 
         self.tool_ctx.deadline = deadline
+        self.tool_ctx.task_text = task
         try:
             status, final_text = self._run_turns(task, messages, deadline)
         except KeyboardInterrupt:

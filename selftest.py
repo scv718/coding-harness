@@ -2606,6 +2606,102 @@ def scenario_writer_options(base):
         return False
 
 
+def scenario_date_review(base):
+    name = "writer --date-review: only a date no source has goes back"
+    try:
+        import contextlib
+        import io
+        import agent as agent_cli
+        repo = make_sample_repo(base)
+        with open(os.path.join(repo, "memo.txt"), "w", encoding="utf-8") as fh:
+            fh.write("(한 과장) 정기 점검은 3. 4.(목)로 예약해 둠.\n"
+                     "전산실 이전은 2027년 2월 21일 회의에서 정함.\n")
+        path = "output/report.md"
+
+        def run(draft, *then):
+            with FakeOllama([
+                ollama_reply(calls=[("read_file", {"path": "memo.txt"})]),
+                ollama_reply(calls=[("write_file", {"path": path,
+                                                    "content": draft})]),
+                ollama_reply(calls=[("task_complete", {"summary": path})]),
+            ] + list(then)) as fake:
+                sink = io.StringIO()
+                with contextlib.redirect_stdout(sink), \
+                        contextlib.redirect_stderr(sink):
+                    code = agent_cli.main([
+                        "--workdir", repo, "--agent", "writer", "--provider",
+                        "ollama", "--model", "gemma-test", "--task",
+                        "memo.txt로 보고서를 써 주세요", "--policy", "deny",
+                        "--runs-dir", os.path.join(base, "date-runs"),
+                        "--retries", "0", "--quiet", "--date-review",
+                        "--base-url", fake.url])
+            with open(os.path.join(repo, path), encoding="utf-8") as fh:
+                return code, fake.requests, fh.read()
+
+        # Another way to write a date and a year the source leaves out are
+        # no reason to ask; numbers that only look like a date are none.
+        good = ("# 보고\n1. 점검일: 2027. 3. 4.\n"
+                "2. 전산실 이전 결정: 2. 21. 회의\n- 비율 4.21, 1/2 이하\n")
+        code, sent, _text = run(good)
+        report(name, code == 0 and len(sent) == 3, "requests={}".format(
+            len(sent)))
+        code, sent, text = run(
+            good.replace("2. 21. 회의", "2028. 2. 21. 회의"),
+            ollama_reply(calls=[("edit_lines", {"path": path, "edits": [
+                {"line": 3, "problem": "연도",
+                 "text": "2. 전산실 이전 결정: 2027. 2. 21. 회의"}]})]),
+            ollama_reply(calls=[("task_complete", {"summary": path})]))
+        gate = sent[3]["messages"][-1]["content"]
+        report("  the lines are named and corrected by number",
+               code == 0 and "2027. 2. 21. 회의" in text
+               and "    3: 2. 전산실 이전 결정" in gate
+               and "<- 2028. 2. 21." in gate and "점검일" not in gate
+               and "edit_file" not in {t["function"]["name"]
+                                       for t in sent[3]["tools"]},
+               _brief(gate))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_edit_repeats(base):
+    name = "edit_file: a document edit that would repeat a part is refused"
+    try:
+        root = os.path.join(base, "edit_repeats")
+        os.makedirs(root)
+        ctx = ToolContext(Sandbox(root))
+        text = ("# 회의록\n\n## 1. 개요\n- 장소: 1층\n\n## 2. 계획\n"
+                "- 교육: 날짜 미정\n- 검토: 요청 받음\n\n## 3. 예산\n- 없음\n")
+        path = os.path.join(root, "a.md")
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+
+        def edit(old, new):
+            said = dispatch_tool(ctx, "edit_file", {
+                "path": "a.md", "old_string": old, "new_string": new})
+            with open(path, encoding="utf-8", newline="") as fh:
+                return said, fh.read()
+
+        # The section's heading is rewritten along, but not named as
+        # replaced; then the same with the whole document; then the end.
+        refused = [edit("- 검토: 요청 받음",
+                        "## 2. 계획\n- 교육: 날짜 미정\n- 검토: 요청이 있었음"),
+                   edit("## 3. 예산\n- 없음",
+                        "# 회의록\n\n## 1. 개요\n- 장소: 1층\n## 3. 예산\n- 0원"),
+                   edit("- 검토: 요청 받음", "- 검토: 요청이 있었음\n\n## 3. 예산")]
+        said, after = edit("- 검토: 요청 받음",
+                           "- 검토: 요청이 있었음\n\n## 2-1. 일정\n- 미정")
+        report(name, all(result.startswith("ERROR") and "twice" in result
+                         and now == text for result, now in refused)
+               and said.startswith("edited") and "## 2-1. 일정" in after,
+               "{} | {}".format(_brief(refused[0][0][:90]), said[:60]))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
 def scenario_optional_tool(base):
     name = "edit_lines: not offered to, nor run for, an agent with all tools"
     try:
@@ -2641,7 +2737,7 @@ def scenario_optional_tool(base):
             fh.write(original)
         out = dispatch_tool(ctx, "edit_lines", {"path": "legacy.txt", "edits": [
             {"line": 2, "problem": "한 줄 추가", "text": "둘째\n새 줄"},
-            {"line": 3, "problem": "필요 없음", "text": ""}]})
+            {"line": 3, "problem": "필요 없음", "text": "''"}]})
         with open(target, "rb") as fh:
             after = fh.read()
         report("  lines are replaced, inserted and removed in the file's "
@@ -2717,6 +2813,8 @@ def main():
         scenario_text_tool_calls(base)
         scenario_writer_spec(base)
         scenario_writer_options(base)
+        scenario_date_review(base)
+        scenario_edit_repeats(base)
         scenario_optional_tool(base)
     finally:
         shutil.rmtree(base, ignore_errors=True)

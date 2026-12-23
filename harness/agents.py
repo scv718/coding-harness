@@ -9,6 +9,7 @@ import shutil
 import sys
 from dataclasses import dataclass, replace
 
+from . import evidence
 from .loop import SYSTEM_PROMPT
 from .sandbox import SandboxViolation
 from .tools import (PLATFORM_NAME, SHELL_NAME, ToolFailure, get_tool_specs,
@@ -53,8 +54,7 @@ How to work:
 1. Read the task and every source file it names (read_file, list_files, search_files). Use only facts found in the task or in those files; never invent names, numbers, dates or quotes.
 2. {guide}
 3. Draft: write the document to a file in the output folder with write_file.
-4. Call task_complete{brief}. The first time, it answers with a review checklist instead of finishing: {review}
-5. Call task_complete again with {note}.
+{finish}
 
 Rules:
 - Write in the language the task asks for; if it does not say, use the language of the task.
@@ -63,7 +63,14 @@ Rules:
 """
 
 
-def writer_prompt(short_summary=False, inline_guide=False, patch_review=False):
+_WRITER_FINISH = """4. Call task_complete{brief}. The first time, it answers with a review checklist instead of finishing: {review}
+5. Call task_complete again with {note}."""
+
+_WRITER_FINISH_DATES = """4. Call task_complete with {note}. When it names lines to check instead of finishing, correct only those lines and call it again; do not write the document again."""
+
+
+def writer_prompt(short_summary=False, inline_guide=False, patch_review=False,
+                  date_review=False):
     """The writer's instructions. The arguments reword the steps that an
     opt-in way of working changes; without any it is WRITER_SYSTEM_PROMPT."""
     against = "the task, the sources and the {}".format(
@@ -85,10 +92,14 @@ def writer_prompt(short_summary=False, inline_guide=False, patch_review=False):
                "If a style guide is attached (see WORKSPACE below), read the "
                "parts of it that apply to this kind of document before you "
                "draft."),
-        brief=" with one short line" if short_summary else "",
-        review=review,
-        note=("one short line naming the output file" if short_summary else
-              "the output path and a short note of what the review changed"))
+        finish=(_WRITER_FINISH_DATES if date_review else
+                _WRITER_FINISH).format(
+            brief=" with one short line" if short_summary else "",
+            review=review,
+            note=("one short line naming the output file" if short_summary
+                  else "the output path" if date_review else
+                  "the output path and a short note of what the review "
+                  "changed")))
 
 
 WRITER_SYSTEM_PROMPT = writer_prompt()
@@ -155,9 +166,19 @@ FACT_CHECKS = (
     "causes, purposes, effects, promises or evaluations.",
 )
 
+# With --date-review a finished draft goes back only for this.
+GATE_DATES = (
+    "CHECK BEFORE FINISHING - these lines have a date that no source has:\n"
+    "{lines}\n"
+    "Look up what the sources say about it and correct the date with "
+    "edit_lines, all lines in one call. Change nothing else in the line, and "
+    "leave a line alone when its date does follow from the sources. Then "
+    "call task_complete again.")
+
 # A draft longer than this is not repeated inside the checklist; the model
 # reads it with read_file instead.
 PATCH_INLINE_CHARS = 6000
+
 WHOLE_FILE_TOOLS = ("write_file", "edit_file")
 
 GUIDE_STEP_UNREAD = (
@@ -253,7 +274,7 @@ class WriterCompletionPolicy:
 
     def __init__(self, review_rounds=1, short_summary=False,
                  inline_guide=False, patch_review=False, checks=(),
-                 draft_dir=None):
+                 draft_dir=None, date_review=False):
         self.review_rounds = int(review_rounds)
         # Opt-ins; with none of them the checklist is REVIEW_GATE as it is.
         self.short_summary = bool(short_summary)  # no note asked for at the end
@@ -261,12 +282,13 @@ class WriterCompletionPolicy:
         self.patch_review = bool(patch_review)    # the review changes lines only
         self.checks = tuple(checks or ())         # further checklist items
         self.draft_dir = draft_dir                # where first drafts are kept
+        self.date_review = bool(date_review)  # only dates no source has
 
     def tools_now(self, tool_ctx, allowed):
         """With patch review the tools follow the phase: the draft is written
         with the whole-file tools, and once the review has begun only single
         lines can change, so a second full draft cannot replace the first."""
-        if not self.patch_review or allowed is None:
+        if not (self.patch_review or self.date_review) or allowed is None:
             return allowed
         if getattr(tool_ctx, "review_rounds_done", 0):
             return set(allowed) - set(WHOLE_FILE_TOOLS)
@@ -309,10 +331,15 @@ class WriterCompletionPolicy:
             if self.draft_dir and not done:
                 _keep_drafts(tool_ctx, written, self.draft_dir)
             tool_ctx.review_rounds_done = done + 1
-            return self._checklist(
-                tool_ctx, written,
-                GUIDE_STEP_UNREAD.format(**guide) if unread
-                else GUIDE_STEP_INLINE if self.inline_guide else GUIDE_STEP)
+            if not self.date_review:
+                return self._checklist(
+                    tool_ctx, written,
+                    GUIDE_STEP_UNREAD.format(**guide) if unread
+                    else GUIDE_STEP_INLINE if self.inline_guide
+                    else GUIDE_STEP)
+            lines = _strange_dates(tool_ctx, written)
+            if lines:
+                return GATE_DATES.format(lines=lines)
         if unread and not getattr(tool_ctx, "guide_reminded", False):
             tool_ctx.guide_reminded = True
             return GUIDE_UNREAD.format(**guide)
@@ -340,6 +367,28 @@ def _numbered_drafts(tool_ctx, written):
     if not views or len(text) > PATCH_INLINE_CHARS or "[...more lines" in text:
         return None
     return text
+
+
+def _strange_dates(tool_ctx, written):
+    """The lines of the written files with a date no source has, or ""."""
+    sources = evidence.gather(tool_ctx, written)
+    if not sources:
+        return ""
+    shown = []
+    for path in written:
+        try:
+            read_file(tool_ctx, path)       # its line numbers are now known
+            with open(os.path.join(tool_ctx.sandbox.root, path),
+                      encoding="utf-8-sig") as fh:
+                found = evidence.unsourced_dates(fh.read(), sources)
+        except (OSError, UnicodeError, ToolFailure, SandboxViolation):
+            continue
+        if found:
+            shown.append("[{}]".format(path))
+            shown.extend("{:>5}: {}   <- {}".format(
+                number, line.strip(), ", ".join(dates))
+                for number, line, dates in found)
+    return "\n".join(shown)
 
 
 def _keep_drafts(tool_ctx, written, draft_dir):
@@ -498,20 +547,24 @@ def reviews_drafts(spec):
 
 def spec_with_options(spec, short_summary=False, guide=None,
                       patch_review=False, checks=(), draft_dir=None,
-                      explore=None):
+                      date_review=False, explore=None):
     """The spec with opt-in behaviour switched on for one run; the spec
     itself when nothing is asked for.
 
     short_summary and guide (a guide text that goes whole into the prompt)
-    fit any agent. patch_review, checks and draft_dir belong to the review
+    fit any agent. patch_review, checks, draft_dir and date_review (which
+    takes the place of the review the first two change) belong to the review
     step of a writing agent. explore ("tools", "delegate" or "both") adds the
     code exploration tools, the tool that hands a question to an explorer,
     or both, to an agent that has tools."""
     writer = reviews_drafts(spec)
-    if (patch_review or checks or draft_dir) and not writer:
+    if (patch_review or checks or draft_dir or date_review) and not writer:
         raise ValueError("agent {!r} does not review a draft".format(spec.name))
+    if date_review and (patch_review or checks):
+        raise ValueError("--date-review replaces the review that "
+                         "--patch-review and --review-checks change")
     if not (short_summary or guide or patch_review or checks or draft_dir
-            or explore):
+            or date_review or explore):
         return spec
     changes = {}
     if explore:
@@ -533,12 +586,14 @@ def spec_with_options(spec, short_summary=False, guide=None,
     prompt = spec.system_prompt or SYSTEM_PROMPT
     if writer:
         if prompt == WRITER_SYSTEM_PROMPT:
-            prompt = writer_prompt(short_summary, bool(guide), patch_review)
+            prompt = writer_prompt(short_summary, bool(guide), patch_review,
+                                   date_review)
         changes["completion"] = WriterCompletionPolicy(
             review_rounds=spec.completion.review_rounds,
             short_summary=short_summary, inline_guide=bool(guide),
-            patch_review=patch_review, checks=checks, draft_dir=draft_dir)
-        if patch_review:
+            patch_review=patch_review, checks=checks, draft_dir=draft_dir,
+            date_review=date_review)
+        if patch_review or date_review:
             tools = changes.get("allowed_tools", spec.allowed_tools)
             if tools is None:
                 tools = tuple(s["name"] for s in get_tool_specs())

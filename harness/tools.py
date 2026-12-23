@@ -60,6 +60,8 @@ class ToolContext:
         self.profile = None
         self.deadline = None  # wall-clock limit of the running loop, if any
         self.written_paths = []  # files this run created or changed
+        self.read_files = []     # full paths read_file has shown
+        self.task_text = None    # the task of the running loop
         # Optional tools that exist for this run. The agent loop sets it from
         # its tool scope; set it yourself when dispatching tools directly.
         self.extra_tools = set()
@@ -317,6 +319,8 @@ def read_file(ctx, path, offset=None, limit=None, repo=None):
     footer = "" if start + len(window) > total else \
         "\n[...more lines; call again with offset={}]".format(start + len(window))
     ctx.sandbox.note_read(abs_path)
+    if abs_path not in ctx.read_files:
+        ctx.read_files.append(abs_path)
     ctx.renumbered.discard(_rel(ctx, abs_path))
     return header + "\n" + body + footer
 
@@ -490,6 +494,15 @@ def edit_file(ctx, path, old_string, new_string, replace_all=False, repo=None):
         raise ToolFailure(
             "old_string occurs {} times in {}; add more surrounding context "
             "or set replace_all=true.".format(count, _rel(ctx, abs_path)))
+    if count == 1 and path.lower().endswith(DOCUMENT_SUFFIXES):
+        repeated = _repeated_part(text, old, new)
+        if repeated:
+            raise ToolFailure(
+                "nothing was changed: new_string also contains {!r}, which "
+                "already stands in the file {} old_string, so that part "
+                "would be there twice. Put all the text you are replacing "
+                "into old_string, or leave the part that stays out of "
+                "new_string.".format(*repeated))
     new_text = text.replace(old, new) if replace_all \
         else text.replace(old, new, 1)
     data = _encode_text(new_text, codec, bom, "new_string")
@@ -499,6 +512,40 @@ def edit_file(ctx, path, old_string, new_string, replace_all=False, repo=None):
     n = count if replace_all else 1
     return "edited {} ({} replacement(s)); {} -> {} chars".format(
         _rel(ctx, abs_path), n, len(text), len(new_text))
+
+
+DOCUMENT_SUFFIXES = (".md", ".markdown", ".txt")
+
+
+def _repeated_part(text, old, new):
+    """(line, "above" or "below") when an edit of a document would leave a
+    part of it standing twice, else None. Models rewrite a whole section
+    but name only a piece of it as the text to replace: new then starts
+    with the heading old stands under, or with two lines from further up,
+    or it ends in the same way with what follows old."""
+    def lines(part):
+        return [line.strip() for line in part.splitlines() if line.strip()]
+
+    def stands(pair, there):
+        # Tables share their head rows; that is no sign of a repeat.
+        return len(pair) == 2 and not pair[0].startswith("|") \
+            and tuple(pair) in zip(there, there[1:])
+
+    before, _, after = text.partition(old)
+    above, below = lines(before), lines(after)
+    given, replaced = lines(new), set(lines(old))
+    if not given:
+        return None
+    first, last = given[0], given[-1]
+    under = next((line for line in reversed(above) if line[0] == "#"), None)
+    following = next((line for line in below if line[0] == "#"), None)
+    if first not in replaced and (first == under
+                                  or stands(given[:2], above)):
+        return first[:80], "above"
+    if last not in replaced and (last == following
+                                 or stands(given[-2:], below)):
+        return last[:80], "below"
+    return None
 
 
 _LINE_NUMBER_RE = re.compile(r"^\s*(\d+)\s*:?\s*$")
@@ -558,12 +605,13 @@ def check_line_edits(edits, total):
             faults.append((index, "line {} does not exist (the file has {} "
                                   "lines)".format(number, total)))
         elif not isinstance(new, str):
-            faults.append((index, "text must be a string ('' removes the "
-                                  "line)"))
+            faults.append((index, "text must be a string (an empty one "
+                                  "removes the line)"))
         elif number in wanted:
             faults.append((index, "line {} is listed twice".format(number)))
         else:
-            wanted[number] = new
+            # Told that '' removes a line, models also write the two quotes.
+            wanted[number] = "" if new.strip() in ("''", '""') else new
     return wanted, faults
 
 
@@ -640,8 +688,8 @@ def apply_line_edits(text, wanted):
                                                   "complete. May hold several "
                                                   "lines: to insert, repeat "
                                                   "the old line and add the "
-                                                  "new ones. '' removes the "
-                                                  "line."},
+                                                  "new ones. An empty string "
+                                                  "removes the line."},
                       },
                       "required": ["line", "problem", "text"],
                   },
