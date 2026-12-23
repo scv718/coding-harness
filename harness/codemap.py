@@ -19,6 +19,7 @@ file with comments and strings blanked (same offsets as the text) and calls
 import ast
 import bisect
 import re
+import warnings
 
 SIG_CHARS = 160
 
@@ -45,13 +46,26 @@ def language_of(path):
     return LANGUAGES.get(path[dot:].lower()) if dot >= 0 else None
 
 
+# The line breaks of str.splitlines, which numbers the lines read_file and
+# search_files show; `ast` counts only the first three of them.
+_LINE_END = re.compile("\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+_PY_LINE_END = re.compile("\r\n|[\n\r]")
+_ODD_LINE_END = re.compile("[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def line_starts(text):
+    """Where each line of `text` starts, numbered as read_file shows it."""
+    return [0] + [m.end() for m in _LINE_END.finditer(text)]
+
+
 class Source:
     """One file being outlined."""
 
     def __init__(self, text, path="", syntax="c"):
         self.text = text
         self.path = path
-        self.code = mask(text, syntax)
+        self.values = []        # where blanked JavaScript literals end
+        self.code = mask(text, syntax, self.values)
         self.symbols = []       # [kind, name, scope, line, end, sig, extra]
         self.package = ""       # Java package, Python/JS module path
         self.note = ""          # set when the outline is a best effort
@@ -59,8 +73,7 @@ class Source:
 
     def line(self, offset):
         if self._starts is None:
-            self._starts = [0] + [m.end() for m in
-                                  re.finditer("\n", self.text)]
+            self._starts = line_starts(self.text)
         return bisect.bisect_right(self._starts, offset)
 
     def add(self, kind, name, offset=None, scope="", line=None, end=None,
@@ -145,11 +158,14 @@ def _regex_span(text, at):
     return None
 
 
-def _mask_js(text):
+def _mask_js(text, values=None):
     """JavaScript/TypeScript with comments, strings, template text and
     regular expression literals blanked. Code inside `${...}` of a template
-    stays, without the braces around it."""
+    stays, without the braces around it. `values` collects where each
+    blanked string, template and regular expression ends: nothing of them
+    is left in the result, but a statement can end with one."""
     out = []
+    ends = [] if values is None else values
     state = {"last": 0}
     templates = []      # brace depth inside each open ${ ... }
     n = len(text)
@@ -169,6 +185,7 @@ def _mask_js(text):
                 return n
             if m.group(0) == "`":
                 blank(start, m.end())
+                ends.append(m.end())
                 return m.end()
             if m.group(0) == "${":
                 blank(start, m.end())
@@ -201,8 +218,11 @@ def _mask_js(text):
             if span is not None:
                 blank(start, span[1])
                 pos = span[1]
+                ends.append(pos)
         else:
             blank(start, pos)       # a comment or a string
+            if first != "/":
+                ends.append(pos)
     out.append(text[state["last"]:])
     return "".join(out)
 
@@ -215,13 +235,16 @@ _MARKUP_EXPR = re.compile(
     r"(?::[\w.-]+)?\s*=\s*)\"([^\"]*)\"", re.S)
 
 
-def _script_only(text):
+def _script_only(text, values=None):
     """A component file (Vue, Svelte) with everything outside its script
     blocks blanked and the script blocks masked as JavaScript."""
     out = [_blank(text)]
     code = list(out[0])
     for m in _SCRIPT_RE.finditer(text):
-        code[m.start(1):m.end(1)] = _mask_js(m.group(1))
+        ends = []
+        code[m.start(1):m.end(1)] = _mask_js(m.group(1), ends)
+        if values is not None:
+            values.extend(m.start(1) + end for end in ends)
     return "".join(code)
 
 
@@ -243,11 +266,11 @@ def _mask_markup(text):
     return "".join(code)
 
 
-def mask(text, syntax):
+def mask(text, syntax, values=None):
     """The text with comments and string contents replaced by spaces, line
     breaks kept, so offsets and line numbers still fit."""
     if syntax == "js":
-        return _mask_js(text)
+        return _mask_js(text, values)
     if syntax == "py":
         return _PY_SKIP.sub(_blank_match, text)
     if syntax == "sql":
@@ -543,6 +566,18 @@ class _JavaRules:
         for more in groups[1:]:         # int a, b;
             if more and _WORD.match(more[0][0]):
                 src.add(kind, more[0][0], more[0][1], _scope(frames))
+        later = tokens[eq_at:] if eq_at is not None else []
+        depth = 0
+        for i, (word, _) in enumerate(later[:-1]):      # int a = 1, b;
+            if word in ("(", "[", "{", "<"):
+                depth += 1
+            elif word in (")", "]", "}", ">"):
+                depth = max(0, depth - 1)
+            elif word == "," and not depth and _WORD.match(later[i + 1][0]) \
+                    and [w for w, _ in later[i + 2:i + 3]] in (
+                        [], ["="], [","], ["["]):
+                src.add(kind, later[i + 1][0], later[i + 1][1],
+                        _scope(frames))
         return sym
 
     def _constant(self, src, code, frames, start, end):
@@ -641,18 +676,23 @@ _JS_NESTED = re.compile(
     r"=>|\b(?:function|class|interface|enum|namespace)\b")
 
 
-def _js_statements(code, tokens):
+def _js_statements(code, tokens, values=()):
     """Split tokens into statements where a line break ends one (there may
-    be no semicolons at all)."""
+    be no semicolons at all). `values` is where the blanked literals end
+    (see _mask_js): one before the line break is what the line ends with,
+    whatever token came before it."""
     out, current = [], []
     depth = 0
     prev_end = 0
     for word, offset in tokens:
-        if current and depth == 0 and current[-1][0] not in _JS_CONT_AFTER \
-                and word not in _JS_CONT_BEFORE \
+        if current and depth == 0 and word not in _JS_CONT_BEFORE \
                 and "\n" in code[prev_end:offset]:
-            out.append(current)
-            current = []
+            at = bisect.bisect_right(values, offset) - 1
+            if current[-1][0] not in _JS_CONT_AFTER or (
+                    at >= 0 and values[at] > prev_end
+                    and "\n" in code[values[at]:offset]):
+                out.append(current)
+                current = []
         current.append((word, offset))
         if word in ("(", "[", "{"):
             depth += 1
@@ -933,14 +973,19 @@ class _JsRules:
             # A type written as `{...}`: the declaration it belongs to may
             # still turn out to be a function (`): { ok: boolean } => ...`).
         tokens = _tokens(code, start, end, _JS_TOKEN)
-        statements = _js_statements(code, tokens) if tokens else []
+        statements = _js_statements(code, tokens, src.values) \
+            if tokens else []
         last = statements.pop() if body and statements else None
         for statement in statements:
             self._declare(src, frames, statement, False)
         if not body:
             return None
-        return self._declare(src, frames, last, True) if last \
-            else _Frame("block")
+        if not last:
+            return _Frame("block")
+        # Earlier statements are done: a brace that leaves this one open (a
+        # type written out) must not bring them up again.
+        frames[-1].start = last[0][1]
+        return self._declare(src, frames, last, True)
 
     def open(self, src, code, frames, pos, inner):
         frame = frames[-1]
@@ -954,7 +999,8 @@ class _JsRules:
                                                            "namespace"):
             return _Frame("block")
         tokens = _tokens(code, frame.start, pos, _JS_TOKEN)
-        statements = _js_statements(code, tokens) if tokens else []
+        statements = _js_statements(code, tokens, src.values) \
+            if tokens else []
         if not statements:
             frame.seen = frame.start
             return _Frame("block")
@@ -1007,7 +1053,7 @@ def _javascript(src):
 @language("svelte", ".svelte", syntax="markup")
 def _component(src):
     src.package = _module_path(src.path)
-    _js_outline(src, _script_only(src.text))
+    _js_outline(src, _script_only(src.text, src.values))
 
 
 # ------------------------------------------------------------------- Python
@@ -1081,12 +1127,27 @@ def _py_by_pattern(src):
 def _python(src):
     src.package = _module_path(src.path)
     try:
-        tree = ast.parse(src.text)
+        with warnings.catch_warnings():
+            # What the file's own code would be warned about (an invalid
+            # escape, say) is not this run's business.
+            warnings.simplefilter("ignore")
+            tree = ast.parse(src.text)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         src.note = "not parsed as Python; outline from def/class lines"
         _py_by_pattern(src)
         return
     _py_walk(src, tree.body, "", "module")
+    if _ODD_LINE_END.search(src.text):
+        # A form feed or the like: `ast` does not count it as a line break,
+        # the tools that show the file do.
+        starts = [0] + [m.end() for m in _PY_LINE_END.finditer(src.text)]
+        for symbol in src.symbols:
+            for part in (3, 4):
+                if symbol[part] and symbol[part] <= len(starts):
+                    at = starts[symbol[part] - 1]
+                    while src.text[at:at + 1] in (" ", "\t", "\x0c"):
+                        at += 1
+                    symbol[part] = src.line(at)
 
 
 # ---------------------------------------------------------- SQL and MyBatis

@@ -70,6 +70,20 @@ class _Tree:
         self.index = index
 
 
+def _written(ctx, root):
+    """The files this run has written with what each looks like now: a
+    second edit of a file has to bring the index up to date as the first
+    did."""
+    stamps = []
+    for path in getattr(ctx, "written_paths", ()):
+        try:
+            found = os.stat(os.path.join(root, path))
+            stamps.append((path, found.st_mtime_ns, found.st_size))
+        except (OSError, ValueError):
+            stamps.append((path, None, None))
+    return stamps
+
+
 def _index_for(ctx, root, prefix=""):
     """The index of one tree, refreshed unless that was done a moment ago."""
     shared = settings(ctx)
@@ -82,7 +96,7 @@ def _index_for(ctx, root, prefix=""):
                                 skip_dirs=SKIP_DIRS,
                                 encodings=_fallback_encodings(ctx))
         shared.indexes[key] = index
-    writes = len(getattr(ctx, "written_paths", ()))
+    writes = _written(ctx, root)
     last = index.last
     # Listing a large tree takes a while; do not repeat it for every call.
     wait = 0.0 if last is None or last.pending or last.seconds < 0.5 \
@@ -139,6 +153,9 @@ def _index_notes(trees):
                     if report.waiting and not report.stopped else ""))
         if report is not None and report.busy:
             notes.append("[{}{}]".format(report.note, where))
+        if report is not None and report.unnamed:
+            notes.append("[not in the index{}: {} source file(s) whose names "
+                         "are not valid Unicode]".format(where, report.unnamed))
         if index.note:
             notes.append("[{}{}]".format(index.note, where))
     return notes
@@ -367,7 +384,9 @@ def find_definition(ctx, name, path=None, repo=None):
                 ", ".join(sorted(set(hints), key=len)[:8])))
         lines.append("It may be defined in another kind of file, come from a "
                      "library, or be built at run time; try search_files.")
-        return "\n".join(lines + notes)
+        # It may also stand in a file that has no outline.
+        return "\n".join(lines + [n for n in map(_skipped_note, trees) if n]
+                         + notes)
 
     found.sort(key=lambda item: (item[0].label,) + _rank(item[1]))
     fit = _fitter(ctx, reserve=260 + sum(len(n) for n in notes))
@@ -435,8 +454,8 @@ def _file_references(tree, path, lang, rx, own_lines, encodings):
     starts = None
     for match in rx.finditer(code):
         if starts is None:
-            starts = [0] + [m.end() for m in re.finditer("\n", code)]
-            lines = text.split("\n")
+            starts = codemap.line_starts(text)
+            lines = text.splitlines()
             outline = tree.index.outline_of(path)
         line = bisect.bisect_right(starts, match.start())
         if line == last_line or line in own_lines:
@@ -829,6 +848,7 @@ def _folder_map(ctx, tree, depth, query, notes):
         # Take files by rank while they fit, then print them in folder order.
         blocks = {}
         probe = _fitter(ctx, reserve + fit.used_chars + 200)
+        probe.used_tokens = fit.used_tokens     # the heading is in already
         for path, lang, count in ranked:
             symbols = by_file.get(path, ())
             if level == 2:
@@ -1007,12 +1027,12 @@ def code_map(ctx, path=".", depth=None, query=None, repo=None):
     base = sandbox.resolve(path or ".", must_exist=True, repo=repo)
     root = search.tree_root(ctx, base)
     prefix = os.path.relpath(base, root).replace(os.sep, "/")
+    prefix = "" if prefix == "." else prefix
     label = ""
     for name, entry in sandbox.repos.items():
         if os.path.normcase(entry["root"]) == os.path.normcase(root):
             label = name
-    tree = _Tree(label, root, "" if prefix == "." else prefix,
-                 _index_for(ctx, root))
+    tree = _Tree(label, root, prefix, _index_for(ctx, root, prefix))
     notes = _index_notes([tree])
     if not label and not tree.prefix and sandbox.repos:
         notes.append("[attached repositories are mapped separately: pass "

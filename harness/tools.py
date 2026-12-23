@@ -521,10 +521,26 @@ def _repeated_part(text, old, new):
     """(line, "above" or "below") when an edit of a document would leave a
     part of it standing twice, else None. Models rewrite a whole section
     but name only a piece of it as the text to replace: new then starts
-    with the heading old stands under, or with two lines from further up,
-    or it ends in the same way with what follows old."""
+    with a heading old stands under, or with two lines from further up in
+    old's section, or it ends in the same way with what follows old, up to
+    and with the next heading. What stands in another section may be said
+    again: an entry of a change log, a standing item of a report."""
     def lines(part):
         return [line.strip() for line in part.splitlines() if line.strip()]
+
+    def headings(part, fenced):
+        """Where in lines(part) the headings are - a `#` line inside a code
+        block is a comment - and whether a code block is open at the end."""
+        found = []
+        for at, line in enumerate(lines(part)):
+            if line.startswith(("```", "~~~")):
+                fenced = not fenced
+            elif line[0] == "#" and not fenced:
+                found.append(at)
+        return found, fenced
+
+    def level(heading):
+        return len(heading) - len(heading.lstrip("#"))
 
     def stands(pair, there):
         # Tables share their head rows; that is no sign of a repeat.
@@ -537,13 +553,19 @@ def _repeated_part(text, old, new):
     if not given:
         return None
     first, last = given[0], given[-1]
-    under = next((line for line in reversed(above) if line[0] == "#"), None)
-    following = next((line for line in below if line[0] == "#"), None)
-    if first not in replaced and (first == under
-                                  or stands(given[:2], above)):
+    heads, fenced = headings(before, False)
+    under = []          # the headings old stands under, the nearest first
+    for at in reversed(heads):
+        if not under or level(above[at]) < level(under[-1]):
+            under.append(above[at])
+    later, _ = headings(after, headings(old, fenced)[1])
+    end = later[0] if later else len(below)
+    if first not in replaced and (
+            first in under
+            or stands(given[:2], above[heads[-1] if heads else 0:])):
         return first[:80], "above"
-    if last not in replaced and (last == following
-                                 or stands(given[-2:], below)):
+    if last not in replaced and (last in below[end:end + 1]
+                                 or stands(given[-2:], below[:end])):
         return last[:80], "below"
     return None
 

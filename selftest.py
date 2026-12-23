@@ -407,6 +407,7 @@ def scenario_checkpoint_resume(base):
                     and state["meta"]["model"] == "fake/model"
                     and isinstance(state["changed_files"], list))
         report("  checkpoint state sane", ok_state)
+        state["written_paths"] = ["notes.md"]   # written before the break
 
         provider_b = FakeProvider([
             assistant(tool_calls=[call("edit_file",
@@ -428,6 +429,9 @@ def scenario_checkpoint_resume(base):
         report(name + " [resumed]",
                result_b.success and result_b.turns_used == 4 and early_context,
                "status={} turns={}".format(result_b.status, result_b.turns_used))
+        report("  the files written before the break are known again",
+               ctx.written_paths == ["notes.md", "app.py"],
+               "{}".format(ctx.written_paths))
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -1789,6 +1793,8 @@ def scenario_search_coverage(base):
         put("slow.txt", "a" * 4000 + "!\n")
         for i in range(30):
             put("many/m{:02d}.txt".format(i), "common\n" * 10)
+            put("wide/w{:02d}.txt".format(i),
+                ("longline " + "word " * 18 + "\n") * 10)
         put("zlast/z.txt", "common\n")
         ctx = ToolContext(Sandbox(root))
 
@@ -1814,6 +1820,17 @@ def scenario_search_coverage(base):
                and "many/m29.txt:" in common
                and "[matching lines per file]" in common,
                _brief(common[:120]))
+
+        from harness import codetools
+        from harness.context import estimate_tokens
+        narrow = ToolContext(Sandbox(root))
+        narrow.explore = codetools.Settings(result_tokens=600)
+        fitted = dispatch_tool(narrow, "search_files", {"pattern": "longline"})
+        report("  with a known context length the counts and the closing "
+               "notes are inside the room of one result, not on top of it",
+               estimate_tokens(fitted) <= 600 and "over 1 MB" in fitted
+               and "wide/w29.txt: 10" in fitted,
+               "{} tokens".format(estimate_tokens(fitted)))
 
         ctx.tool_overrides["search_files"] = search.FULL_SPEC
         counted = dispatch_tool(ctx, "search_files",
@@ -1873,6 +1890,7 @@ def scenario_search_coverage(base):
                and said[0][0].startswith("search not finished")
                and said[1][1] == ["src/z.py", "data/a.json",
                                   "lib/inner/x.py", "lib/inner/n.md"]
+               and said[1][0].startswith("search not finished")
                and "searched only in part, 1 of 2 files: the separate "
                    "repositories lib/inner/" in said[1][0],
                _brief(str(said)))
@@ -1901,6 +1919,10 @@ def scenario_search_coverage(base):
         report("  a runaway pattern is stopped and reported",
                "stopped: time budget" in slow and elapsed < 15,
                "{:.1f}s {}".format(elapsed, slow[-120:]))
+        report("  a repeat around alternatives is run where it can be "
+               "stopped as well",
+               search.analyse("(a|aa)+$", 0)[2]
+               and not search.analyse("(foo|bar)baz", 0)[2])
 
         outside = os.path.join(base, "search-outside")
         os.makedirs(outside)
@@ -1967,6 +1989,11 @@ def scenario_code_outline(base):
                         ("field", "Line.sizes", 2),
                         ("constructor", "Line.Line", 3),
                         ("method", "Line.total", 4)}, "{}".format(sorted(line)))
+        _src, several = outline("Several.java",
+                                "class Several {\n    int a, b = 3, c;\n}\n")
+        report("  every name of one Java field declaration, also after an "
+               "initializer", {"Several.a", "Several.b", "Several.c"}
+               <= {entry[1] for entry in several}, "{}".format(sorted(several)))
 
         _src, ts = outline("web/basket.ts")
         _src, vue = outline("web/Pick.vue")
@@ -1981,6 +2008,28 @@ def scenario_code_outline(base):
                and {("method", "default.methods.pick", 5),
                     ("function", "helper", 8)} <= vue,
                "{} | {}".format(sorted(names(ts)), sorted(vue)))
+
+        loose, bare = outline("web/bare.ts", (
+            "const label = 'x'\n"
+            "let count = 0\n"
+            "const tag = /ab+c/\n"
+            "export function afterAll() {}\n"
+            "class Form {\n"
+            "  title = ''\n"
+            "  size: number = 1\n"
+            "  options: { retries: number } = { retries: 1 }\n"
+            "  submit() {}\n"
+            "}\n"))
+        report("  JavaScript without semicolons: a line that ends in a "
+               "string or a regex ends its statement, and nothing is listed "
+               "twice",
+               bare == {("variable", "label", 1), ("variable", "count", 2),
+                        ("variable", "tag", 3), ("function", "afterAll", 4),
+                        ("class", "Form", 5), ("property", "Form.title", 6),
+                        ("property", "Form.size", 7),
+                        ("property", "Form.options", 8),
+                        ("method", "Form.submit", 9)}
+               and len(loose.symbols) == len(bare), "{}".format(sorted(bare)))
 
         _src, sql = outline("db/schema.sql")
         _src, xml = outline("mapper/OrderMapper.xml")
@@ -2002,6 +2051,18 @@ def scenario_code_outline(base):
                and {("class", "Draft", 1), ("method", "Draft.keep", 2),
                     ("function", "broken", 5)} <= draft
                and "not parsed" in broken.note, "{}".format(sorted(draft)))
+
+        import warnings
+        with warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter("always")
+            paged, feed = outline("old.py", (
+                "import re\n\x0c\nPAT = re.compile('\\d')\n"
+                "def late():\n    pass\n"))
+        report("  lines are numbered as read_file numbers them (a form feed "
+               "breaks a line), and a file's own warnings stay out",
+               feed == {("variable", "PAT", 4), ("function", "late", 5)}
+               and paged.symbols[1][5] == "def late():" and not warned,
+               "{} warned={}".format(sorted(feed), len(warned)))
 
         @codemap.language("toy", ".toy", syntax="c")
         def _toy(src):
@@ -2097,6 +2158,64 @@ def scenario_code_index(base):
                and len(inside.named("Ledger")) == 1
                and not os.path.exists(os.path.join(tree, ".index")))
         inside.close()
+        blocker = os.path.join(base, "not-a-folder")
+        open(blocker, "w").close()
+        nowhere = codeindex.Index(tree, os.path.join(blocker, "index"))
+        report("  an index folder that cannot be made: memory only, and "
+               "said so", nowhere.path is None and "in memory" in nowhere.note,
+               nowhere.note)
+        nowhere.close()
+
+        # Two runs index the same tree at once: the second compares the
+        # tree with the index before the first has stored anything.
+        shared = os.path.join(base, "index-shared")
+        early = codeindex.Index(tree, shared)
+        late = codeindex.Index(tree, shared)
+        real_language = codeindex.codemap.language_of
+
+        def first_gets_there(path):
+            codeindex.codemap.language_of = real_language
+            early.refresh()
+            return real_language(path)
+        codeindex.codemap.language_of = first_gets_there
+        try:
+            late.refresh()
+        finally:
+            codeindex.codemap.language_of = real_language
+        report("  two runs building the same index at once both keep it",
+               not late.note and late.path and late.totals() == early.totals()
+               and early.totals()[0] > 0,
+               "{} {} {}".format(late.note, late.totals(), early.totals()))
+        early.close()
+
+        # A file another program holds cannot be opened; later it can.
+        real_load = late._load
+        late._load = lambda item: (b"", "unreadable") \
+            if item[0] == "tools/ledger.py" else real_load(item)
+        with open(ledger, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n\ndef reopen():\n    return 0\n")
+        late.refresh()
+        held = len(late.named("reopen")), list(late.skipped())
+        late._load = real_load
+        late.refresh()
+        report("  a file that could not be opened is tried again",
+               held == (0, ["unreadable"]) and len(late.named("reopen")) == 1
+               and not late.skipped(), "{}".format(held))
+
+        odd = os.path.join(tree, "tools", "old_\udcc7.py")
+        try:
+            with open(odd, "w") as fh:
+                fh.write("def other():\n    pass\n")
+        except (OSError, UnicodeError):
+            odd = None          # this file system has no such names
+        if odd:
+            unnamed = late.refresh().unnamed
+            os.remove(odd)
+            report("  a file whose name is not valid Unicode is counted, "
+                   "not indexed, and stops nothing",
+                   unnamed == 1 and len(late.named("reopen")) == 1,
+                   "unnamed={}".format(unnamed))
+        late.close()
 
         # The libraries named in the overview: what several files import,
         # without the standard library and the tree's own packages.
@@ -2224,7 +2343,59 @@ def scenario_code_tools(base):
                and "unknown tool" in dispatch_tool(plain, "code_map", {})
                and "code_map" not in {s["name"] for s in get_tool_specs()},
                escaped[:80])
-        for index in ctx.explore.indexes.values():
+
+        import re
+        tight = dispatch_tool(explore_ctx(tree, store, tokens=100),
+                              "code_map", {"depth": 2})
+        listed = len(re.findall(r"^  \S+\.\w+: ", tight, re.M))
+        left = re.search(r"left out: (\d+) of (\d+) files", tight)
+        report("  code_map: every file is either listed or counted as left "
+               "out", left is not None
+               and listed + int(left.group(1)) == int(left.group(2)),
+               _brief(tight[-160:]))
+
+        # The index follows the run's own edits, a second one of the same
+        # file included, also where a refresh is too slow to repeat for
+        # every call (a large tree; pretended here).
+        def audit_line():
+            said = dispatch_tool(ctx, "find_definition", {"name": "audit"})
+            return said.splitlines()[1].split(":")[1]
+        lines = [audit_line()]
+        for old, new in (("def audit", "# one\ndef audit"),
+                         ("# one", "# one\n# two")):
+            dispatch_tool(ctx, "edit_file", {"path": "tools/ledger.py",
+                                             "old_string": old,
+                                             "new_string": new})
+            lines.append(audit_line())
+            for index in ctx.explore.indexes.values():
+                index.last.seconds = 5.0
+        report("  the index follows a second edit of the same file",
+               lines == ["10", "11", "12"], "{}".format(lines))
+
+        from harness import codeindex
+        with open(os.path.join(tree, "tools", "huge.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("def unseen():\n    pass\n" + "# pad\n" * 200000)
+        os.makedirs(os.path.join(tree, "lib", "other", ".git"))
+        with open(os.path.join(tree, "lib", "other", "far.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("class Faraway:\n    pass\n")
+        spent, codeindex.NESTED_SECONDS = codeindex.NESTED_SECONDS, -1.0
+        try:
+            fresh = explore_ctx(tree, os.path.join(base, "index-store-far"))
+            inner = dispatch_tool(fresh, "code_map", {"path": "lib/other"})
+            absent = dispatch_tool(fresh, "find_definition",
+                                   {"name": "unseen"})
+        finally:
+            codeindex.NESTED_SECONDS = spent
+        report("  code_map of a repository inside the tree reads it at "
+               "once; a name not found comes with the files that have no "
+               "outline",
+               "class Faraway" in inner and absent.startswith("no definition")
+               and "over 1 MB (tools/huge.py)" in absent,
+               _brief(inner[:80] + " | " + absent[-90:]))
+        for index in list(ctx.explore.indexes.values()) \
+                + list(fresh.explore.indexes.values()):
             index.close()
         return True
     except Exception as exc:
@@ -2244,12 +2415,12 @@ def scenario_explorer_agent(base):
             ctx = ToolContext(Sandbox(tree))
             loop_class = explorer.setup(ctx, spec, index_dir=store)
             with FakeOllama(replies) as fake:
-                loop = loop_class(fake.provider(), "m", ctx,
-                                  system_prompt=spec.system_prompt,
-                                  allowed_tools=list(spec.allowed_tools),
-                                  completion_policy=spec.completion,
-                                  max_turns=turns, total_timeout=60,
-                                  quiet=True)
+                loop = run.loop = loop_class(
+                    fake.provider(), "m", ctx,
+                    system_prompt=spec.system_prompt,
+                    allowed_tools=list(spec.allowed_tools),
+                    completion_policy=spec.completion,
+                    max_turns=turns, total_timeout=60, quiet=True)
                 result = loop.run(task)
             for index in ctx.explore.indexes.values():
                 index.close()
@@ -2279,6 +2450,21 @@ def scenario_explorer_agent(base):
                and "`MemoryStore.java:16`. It" in text
                and "2 of 4 cited locations do not exist" in text,
                _brief(text[-160:]))
+
+        cited = os.path.join(base, "cite-tree")
+        for rel in ("src/a.py", "web/[id]/+page.ts"):
+            os.makedirs(os.path.dirname(os.path.join(cited, rel)),
+                        exist_ok=True)
+            with open(os.path.join(cited, rel), "w", encoding="utf-8") as fh:
+                fh.write("x = 1\n" * 5)
+        _text, counts = explorer.verify_citations(
+            ToolContext(Sandbox(cited)),
+            "저장은 src/a.py:3에서 하고 화면은 web/[id]/+page.ts:2이다. "
+            "캐시는 cache.internal:6379에 있고 없는 곳은 src/b.py:1이다.")
+        report("  a citation is read with a word of the answer right after "
+               "it and with a bracket in its path; a host:port is none",
+               counts == {"cited": 3, "missing": 1, "places": ["src/b.py:1"]},
+               "{}".format(counts))
 
         # What a small model does: answers from memory, cites a place that
         # does not exist, and gets it right once told.
@@ -2339,6 +2525,16 @@ def scenario_explorer_agent(base):
                and any("nothing searched: no file here has a path matching"
                        in str(m.get("content")) for m in told),
                "{} | {}".format(result.status, _brief(result.final_text)))
+        fake, result = run([
+            ollama_reply(calls=[("search_files", {"pattern": "save"})]),
+            ollama_reply("It is in MemoryStore.java:16.\n"
+                         "UNCONFIRMED: what calls it"),
+            {"error": "model unloaded"},
+        ], "where is an order saved?", 16)
+        report("  nor does a model that fails after that",
+               result.success and "provider_error" in result.final_text
+               and result.final_text.startswith("It is in MemoryStore.java:16"),
+               "{} | {}".format(result.status, _brief(result.final_text)))
 
         # Told to look again it only says that it did.
         fake, result = run([
@@ -2355,6 +2551,33 @@ def scenario_explorer_agent(base):
                and "gives no location" in told[2]
                and "called no tool since" in told[3],
                "{} | {}".format(result.turns_used, _brief(told[3])))
+
+        # The layout is drawn before the first request and may have to
+        # index the tree for it: that is time of the run too.
+        from harness import codetools
+        real_overview, limits = codetools.overview, []
+
+        def slow_overview(ctx, room=28):
+            limits.append(ctx.deadline)
+            time.sleep(0.3)
+            return real_overview(ctx, room)
+        codetools.overview = slow_overview
+        started = time.time()
+        try:
+            fake, result = run([
+                ollama_reply(calls=[("code_map", {})]),
+                ollama_reply("It is in tools/ledger.py:1."),
+            ], "where is Ledger?", 4)
+        finally:
+            codetools.overview = real_overview
+        report("  the opening layout has a share of the run's time and "
+               "what it takes comes off it",
+               result.success and limits[0] is not None
+               and limits[0] - started <= 60 * explorer.LAYOUT_SHARE + 1
+               and run.loop.total_timeout <= 60 - 0.25,
+               "limit={} left={}".format(
+                   limits[0] and round(limits[0] - started, 1),
+                   round(run.loop.total_timeout, 1)))
 
         fake, result = run([
             ollama_reply(calls=[("code_map", {})]),
@@ -2989,6 +3212,55 @@ def scenario_date_review(base):
                and "edit_file" not in {t["function"]["name"]
                                        for t in sent[3]["tools"]},
                _brief(gate))
+
+        from harness import evidence
+        from harness.agents import WriterCompletionPolicy
+
+        def strange(draft, *sources):
+            return [dates for _number, _line, dates
+                    in evidence.unsourced_dates(draft, list(sources))]
+        dotted = "회의일: 2026.12.21"
+        report("  a source's date in another notation is that date; a "
+               "section number or a version is no date",
+               strange("12월 21일 회의\n## 1.1. 개요\n버전은 3.11. 그대로",
+                       dotted) == []
+               and strange("12월 22일 회의", dotted) == [["12월 22일"]],
+               "{}".format(strange("12월 21일 회의\n## 1.1. 개요", dotted)))
+        minutes = ("2027. 2. 23.(화) 회의. 초안은 내일까지, 의견은 이번 주 "
+                   "금요일까지 낸다.")
+        report("  a day the sources name by a word (내일, 이번 주) may be "
+               "written out as its date; without the word it may not",
+               strange("초안 2. 24.(수), 의견 2. 26.(금)", minutes) == []
+               and strange("의견 3. 5.(금)", minutes) == [["3. 5."]]
+               and strange("의견 2. 26.(금)", minutes.replace(
+                   "내일", "곧").replace("이번 주 ", "")) == [["2. 26."]],
+               "{}".format(strange("초안 2. 24.(수), 의견 2. 26.(금)",
+                                   minutes)))
+
+        # A run that does not know what it wrote (resumed from an older
+        # checkpoint) still has its document checked, and a long source is
+        # cut where the limit falls, not dropped.
+        ctx = ToolContext(Sandbox(repo))
+        ctx.sandbox.restrict_writes("output")
+        ctx.read_files = [os.path.join(ctx.sandbox.root, "memo.txt")]
+        with open(os.path.join(repo, path), "w", encoding="utf-8") as fh:
+            fh.write("# 보고\n이전 결정: 2. 22. 회의\n")
+        gate = WriterCompletionPolicy(date_review=True).on_task_complete(ctx)
+        long_source = os.path.join(base, "long-source.txt")
+        with open(long_source, "w", encoding="utf-8") as fh:
+            fh.write("회의는 2026. 12. 21.에 했다.\n" + "가" * 300000)
+        ctx.read_files = [long_source]
+        cut = []
+        kept = evidence.gather(ctx, [], cut)
+        report("  the date check does not depend on the list of written "
+               "files, and a source longer than the limit is used up to it "
+               "and named",
+               gate is not None and "<- 2. 22." in gate
+               and len(kept) == 1 and kept[0].startswith("회의는 2026. 12. 21.")
+               and cut == [long_source],
+               "{} | kept={} cut={}".format(_brief(str(gate))[:60],
+                                            [len(text) for text in kept],
+                                            len(cut)))
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -3026,6 +3298,12 @@ def scenario_edit_repeats(base):
                          and now == text for result, now in refused)
                and said.startswith("edited") and "## 2-1. 일정" in after,
                "{} | {}".format(_brief(refused[0][0][:90]), said[:60]))
+        # Two lines that stand in another section are said again here.
+        said, after = edit("- 없음",
+                           "- 교육: 날짜 미정\n- 검토: 요청이 있었음\n- 없음")
+        report("  what stands in another section may be repeated",
+               said.startswith("edited")
+               and after.count("- 교육: 날짜 미정") == 2, said[:80])
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))

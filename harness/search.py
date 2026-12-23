@@ -76,8 +76,9 @@ def analyse(pattern, flags):
     none worth testing for); a file without it is skipped unread by the
     pattern. folded says the literal is compared case-insensitively. risky
     marks patterns whose matching time is not bounded by the line length in
-    practice - two or more open-ended repeats, or a back-reference - which
-    are therefore run where they can be stopped."""
+    practice - two or more open-ended repeats, a repeat around a choice of
+    ways to match (alternatives, or a repeat of varying length), or a
+    back-reference - which are therefore run where they can be stopped."""
     try:
         try:
             from re import _parser as parser
@@ -89,24 +90,29 @@ def analyse(pattern, flags):
         repeats = [0]
         risky = [False]
 
-        def weigh(items):
+        def weigh(items, again=False):
+            # `again`: inside something that is matched more than once.
             for op, arg in items:
                 name = str(op)
                 if name in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
                     if arg[1] > 100:
                         repeats[0] += 1
-                    weigh(arg[2])
+                    if again and arg[0] != arg[1]:
+                        risky[0] = True         # (x?){30}, (.*a){12}
+                    weigh(arg[2], again or arg[1] > 1)
                 elif name == "SUBPATTERN":
-                    weigh(arg[-1])
+                    weigh(arg[-1], again)
                 elif name == "BRANCH":
+                    if again:
+                        risky[0] = True         # (a|aa)+
                     for branch in arg[1]:
-                        weigh(branch)
+                        weigh(branch, again)
                 elif name in ("GROUPREF", "GROUPREF_EXISTS"):
                     risky[0] = True
                 elif name in ("ASSERT", "ASSERT_NOT"):
-                    weigh(arg[1])
+                    weigh(arg[1], again)
                 elif name == "ATOMIC_GROUP":
-                    weigh(arg)
+                    weigh(arg, again)
 
         def required(items):
             """Literal characters in order, None where the run breaks."""
@@ -194,23 +200,34 @@ class Fitter:
     run's character limit and, when the model's context length is known,
     the share of it one result gets."""
 
-    def __init__(self, ctx, reserve=0):
+    def __init__(self, ctx, reserve=0, around=()):
+        """`around`: lines the caller puts around the collected ones (counts,
+        closing notes). They are part of the same result, so their room
+        comes out of this one's."""
         settings = getattr(ctx, "explore", None)
         tokens = getattr(settings, "result_tokens", None)
+        reserve += sum(len(line) + 1 for line in around)
         self.chars = max(400, int(ctx.max_output_chars) - 200 - reserve)
         # Rough on purpose: the loop's own estimate counts about three
         # ASCII characters to a token and one token to any other character.
         self.tokens = int(tokens * 0.85) if tokens else None
+        if self.tokens:
+            self.tokens = max(1, self.tokens - sum(
+                self._cost(line) for line in around))
         self.lines = []
         self.used_chars = 0
         self.used_tokens = 0
         self.full = False
 
+    @staticmethod
+    def _cost(line):
+        wide = len(line) - len(line.encode("ascii", "ignore"))
+        return (len(line) - wide + 3) // 3 + wide
+
     def add(self, line):
         if self.full:
             return False
-        wide = len(line) - len(line.encode("ascii", "ignore"))
-        cost = (len(line) - wide + 3) // 3 + wide
+        cost = self._cost(line)
         if self.used_chars + len(line) + 1 > self.chars or (
                 self.tokens and self.used_tokens + cost > self.tokens):
             self.full = True
@@ -350,8 +367,10 @@ def _coverage(listing, skipped, summary, scanned, total_files, seconds):
         lines.append("[{} line(s) over {} characters were searched only up "
                      "to that length]".format(summary["cut"], LINE_MATCHED))
     if listing.stopped:
-        lines.append("[stopped listing files: {}; narrow path or glob]"
-                     .format(listing.stopped))
+        # A glob chooses among the files listed; it does not shorten the
+        # listing.
+        lines.append("[stopped listing files: {}; give a narrower path (a "
+                     "glob does not help here)]".format(listing.stopped))
     if summary.get("stopped"):
         lines.append("[stopped: time budget of {:.0f}s reached after {} of "
                      "{} files{}, source files first; the rest was not "
@@ -476,7 +495,7 @@ def run(ctx, pattern, path=".", glob=None, ignore_case=False, repo=None,
     total = sum(count for _, count, _ in files)
     if not total:
         head = "no matches for {!r} (scanned {} files)".format(pattern, scanned)
-        if summary.get("stopped") or listing.stopped:
+        if summary.get("stopped") or listing.stopped or partly is not None:
             head = ("search not finished: no matches for {!r} in the {} files "
                     "searched so far".format(pattern, scanned))
         elif glob and not rels and listing.files:
@@ -488,7 +507,7 @@ def run(ctx, pattern, path=".", glob=None, ignore_case=False, repo=None,
                     "out".format(glob))
         return "\n".join([head] + notes)
 
-    out = Fitter(ctx, reserve=sum(len(n) + 1 for n in notes))
+    out = Fitter(ctx, around=notes)
     if files_only:
         out.add("[{} matching lines in {} files]".format(total, len(files)))
         ranks = _ranks(files, nested)
@@ -513,7 +532,7 @@ def run(ctx, pattern, path=".", glob=None, ignore_case=False, repo=None,
         if not out.full:
             return "\n".join(out.lines + notes)
         # It does not fit after all (long lines or a small context window).
-        out = Fitter(ctx, reserve=sum(len(n) + 1 for n in notes))
+        out = Fitter(ctx, around=notes)
 
     ranks = _ranks(files, nested)
     near = ranks[0] + ranks[1]
@@ -523,8 +542,7 @@ def run(ctx, pattern, path=".", glob=None, ignore_case=False, repo=None,
     else:           # the search was for those repositories
         counts = _count_lines(files)
         per = "file" if len(files) <= COUNT_LINES else "folder"
-    room = Fitter(ctx, reserve=sum(len(n) + 1 for n in notes)
-                  + sum(len(c) + 1 for c in counts) + 160)
+    room = Fitter(ctx, reserve=160, around=notes + counts)
     budget_lines = min(HIT_CAP, max(1, room.chars // 80)) // span
     if room.tokens:
         budget_lines = min(budget_lines, max(1, room.tokens // 30 // span))

@@ -13,17 +13,19 @@ import os
 import re
 import time
 
-from . import fileset
+from . import fileset, scan
 from .agents import DELEGATE_TOOL, EXPLORE_TOOLS, get_spec
 from .context import ContextMeter
 from .loop import AgentLoop
-from .tools import SKIP_DIRS, ToolContext, ToolFailure, optional_tools
+from .tools import (MAX_READ_BYTES, SKIP_DIRS, ToolContext, ToolFailure,
+                    _fallback_encodings, optional_tools)
 
 DEFAULT_TURNS = 12
 DEFAULT_TOKENS = 120000
 MIN_SECONDS = 20            # less than this left: do not start an explorer
 RETURN_MARGIN = 10          # seconds kept for the asker after the answer
 LIST_SECONDS = 5.0
+LAYOUT_SHARE = 0.25         # of a run's time limit, for the opening layout
 
 # Loop settings an explorer takes over from the run that hosts it.
 _PASSED = ("quiet", "temperature", "max_tokens", "num_ctx", "text_tool_calls",
@@ -141,7 +143,20 @@ class LookingLoop(AgentLoop):
 
     def run(self, task_text, resume_state=None):
         if not resume_state:
-            task_text += self._layout()
+            # Drawn before the clock of the run starts, and it may have to
+            # index the tree first: it gets a share of the run's time, and
+            # what it takes comes off that time.
+            began = time.time()
+            if self.total_timeout:
+                self.tool_ctx.deadline = began \
+                    + LAYOUT_SHARE * self.total_timeout
+            try:
+                task_text += self._layout()
+            finally:
+                self.tool_ctx.deadline = None
+            if self.total_timeout:
+                self.total_timeout = max(
+                    1.0, self.total_timeout - (time.time() - began))
         return self._mark_ungrounded(
             super().run(task_text, resume_state=resume_state))
 
@@ -286,9 +301,9 @@ class ExplorerLoop(LookingLoop):
         self._question = (str(resume_state.get("task") or task_text)
                           if resume_state else task_text).split("[HARNESS]")[0]
         result = super().run(task_text, resume_state=resume_state)
-        if self._earlier and result.status in (
-                "tool_loop_stalled", "timeout", "max_turns"):
-            # Asking for more must not cost the answer that was there.
+        if self._earlier and result.status != "completed":
+            # Asking for more must not cost the answer that was there,
+            # however the run ended after that.
             result.final_text = self._earlier + EARLIER.format(result.status)
             result.status = "completed"
         if result.status in ("completed", "ungrounded"):
@@ -472,10 +487,15 @@ def delegate(ctx, question):
 
 # ---------------------------------------------------------------- citations
 
+# What follows the line number may be a word of the answer's own language
+# written right after it (`a.py:3에서`); only more of a number or name is not.
+# A colon in front is a label's (`위치:a.py:3`) unless it ends a host or a
+# drive (`host:8080/a.py:3`).
 _CITE = re.compile(
-    r"(?<![\w/\\.:@-])"
+    r"(?<![\w/\\.@-])(?<![A-Za-z0-9]:)"
     r"((?:[\w.@+~-]+[/\\])*[\w.@+~-]*\.[A-Za-z]\w{0,9})"
-    r"(?::(\d+)(?:\s?[-\u2013~]\s?(\d+))?|#L(\d+)(?:-L?(\d+))?)(?!\w)")
+    r"(?::(\d+)(?:\s?[-\u2013~]\s?(\d+))?|#L(\d+)(?:-L?(\d+))?)"
+    r"(?![A-Za-z0-9_])")
 
 
 class _Files:
@@ -499,7 +519,10 @@ class _Files:
             return None     # missing, or outside what this run may read
         return full if os.path.isfile(full) else None
 
-    def locate(self, path):
+    def locate(self, path, before=""):
+        """The files a cited path stands for. `before` is the text in front
+        of the citation: a file name with a character a citation is not
+        read with (a bracket, a space) arrives here without its beginning."""
         path = path.replace("\\", "/")
         while path.startswith("./"):
             path = path[2:]
@@ -520,11 +543,28 @@ class _Files:
                     deadline=time.monotonic() + LIST_SECONDS)
                 self.listings.append((root, listing.files))
         low = path.lower()
+        before = before.replace("\\", "/").lower()
         for root, files in self.listings:
             for rel, _size, _mtime in files:
-                if rel.lower() == low or rel.lower().endswith("/" + low):
+                name = rel.lower()
+                if name == low or name.endswith("/" + low):
                     found.append(os.path.join(root, rel.replace("/", os.sep)))
+                elif before and name.endswith(low):
+                    # `[id]/+page.svelte:2` is read as `page.svelte:2`: it
+                    # is this file when the text in front completes the name.
+                    start = name[:-len(low)].rpartition("/")[2]
+                    if start and before.endswith(start):
+                        found.append(os.path.join(root,
+                                                  rel.replace("/", os.sep)))
         return found
+
+    def has_kind(self, path):
+        """Whether any listed file ends like this bare `name.ext`. Where
+        none does, `cache.internal:6379` or `Service.save:42` is no file."""
+        end = path[path.rfind("."):].lower()
+        return any(rel.lower().endswith(end)
+                   for _root, files in self.listings or ()
+                   for rel, _size, _mtime in files)
 
     def length(self, full):
         if full not in self.lengths:
@@ -543,14 +583,30 @@ class _Files:
             self.lengths[full] = count + (0 if last == b"\n" else 1)
         return self.lengths[full]
 
-    def problem(self, path, first, last):
+    def shown_length(self, full):
+        """The number of lines read_file shows, which is more than length()
+        where the file has a form feed or another break `\\n` is not."""
+        try:
+            if os.path.getsize(full) > MAX_READ_BYTES:
+                return self.length(full)
+            with open(full, "rb") as fh:
+                text, _exact = scan.decode(fh.read(),
+                                           _fallback_encodings(self.ctx))
+        except OSError:
+            return self.length(full)
+        return len(text.splitlines()) if text is not None \
+            else self.length(full)
+
+    def problem(self, path, first, last, before=""):
         """Why a cited location does not exist, or None when it does."""
-        files = self.locate(path)
+        files = self.locate(path, before)
         if not files:
             return "no such file"
         if first < 1:
             return "no line {}".format(first)
         longest = max(self.length(full) for full in files)
+        if longest < max(first, last or first):
+            longest = max(self.shown_length(full) for full in files)
         if longest < max(first, last or first):
             return "the file has {} lines".format(max(longest, 0))
         return None
@@ -571,7 +627,13 @@ def verify_citations(ctx, text):
         last = match.group(3) or match.group(5)
         key = (path, first, last)
         if key not in verdicts:
-            verdicts[key] = files.problem(path, first, int(last) if last else None)
+            problem = files.problem(path, first, int(last) if last else None,
+                                    text[max(0, match.start() - 200):
+                                         match.start()])
+            if problem == "no such file" and "/" not in path \
+                    and "\\" not in path and not files.has_kind(path):
+                continue        # a host:port, a Class.method:line
+            verdicts[key] = problem
         if verdicts[key]:
             end = match.end()
             if text[end:end + 1] == "`":

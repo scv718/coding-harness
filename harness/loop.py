@@ -508,6 +508,7 @@ class AgentLoop:
             "changed_files": changed_files(self.tool_ctx),
             "last_test_output": last_tool_output(messages),
             "read_files": list(self.tool_ctx.read_files),
+            "written_paths": list(self.tool_ctx.written_paths),
             "messages": messages,
         }
         for path in self.checkpoint_paths:
@@ -543,6 +544,8 @@ class AgentLoop:
             self.compactions = int(resume_state.get("compactions") or 0)
             self.tool_ctx.read_files = list(resume_state.get("read_files")
                                             or [])
+            self.tool_ctx.written_paths = list(
+                resume_state.get("written_paths") or [])
             self.log("[resume] continuing from checkpoint: {} turns used".format(
                 self.turns_used))
             if self.turns_used >= self.max_turns:

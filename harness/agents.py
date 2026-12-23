@@ -12,8 +12,9 @@ from dataclasses import dataclass, replace
 from . import evidence
 from .loop import SYSTEM_PROMPT
 from .sandbox import SandboxViolation
-from .tools import (PLATFORM_NAME, SHELL_NAME, ToolFailure, get_tool_specs,
-                    read_file, run_command_internal)
+from .tools import (PLATFORM_NAME, SHELL_NAME, ToolFailure, UndecodableText,
+                    _decode_text, _rel, get_tool_specs, read_file,
+                    run_command_internal)
 
 
 CODING_SYSTEM_PROMPT = """You are a headless software-engineering agent working autonomously inside a fixed working directory on {platform}.
@@ -371,23 +372,40 @@ def _numbered_drafts(tool_ctx, written):
 
 def _strange_dates(tool_ctx, written):
     """The lines of the written files with a date no source has, or ""."""
-    sources = evidence.gather(tool_ctx, written)
+    out_root = tool_ctx.sandbox.write_root
+    if not written and out_root:
+        # The run does not know what it wrote (a document made by a
+        # command, a checkpoint without the list): what the folder holds.
+        written = [os.path.relpath(os.path.join(folder, name),
+                                   tool_ctx.sandbox.root).replace(os.sep, "/")
+                   for folder, _, names in os.walk(out_root)
+                   for name in sorted(names)]
+    missed = []
+    sources = evidence.gather(tool_ctx, written, missed)
     if not sources:
         return ""
     shown = []
     for path in written:
         try:
             read_file(tool_ctx, path)       # its line numbers are now known
-            with open(os.path.join(tool_ctx.sandbox.root, path),
-                      encoding="utf-8-sig") as fh:
-                found = evidence.unsourced_dates(fh.read(), sources)
-        except (OSError, UnicodeError, ToolFailure, SandboxViolation):
+            with open(os.path.join(tool_ctx.sandbox.root, path), "rb") as fh:
+                # Decoded as read_file does: a document kept in another
+                # encoding is checked as well.
+                draft = _decode_text(fh.read(), tool_ctx)[0]
+            found = evidence.unsourced_dates(draft, sources)
+        except (OSError, UnicodeError, ToolFailure, SandboxViolation,
+                UndecodableText):
             continue
         if found:
             shown.append("[{}]".format(path))
             shown.extend("{:>5}: {}   <- {}".format(
                 number, line.strip(), ", ".join(dates))
                 for number, line, dates in found)
+    if shown and missed:
+        shown.append("[not compared to its end: {}. A date that stands only "
+                     "there is not known here; read that part before "
+                     "changing such a line.]".format(
+                         ", ".join(_rel(tool_ctx, path) for path in missed)))
     return "\n".join(shown)
 
 

@@ -15,7 +15,7 @@ import time
 
 from . import codemap, fileset, scan
 
-VERSION = 1                 # change when the stored outlines would differ
+VERSION = 2                 # change when the stored outlines would differ
 MAX_FILE_BYTES = 1_000_000  # larger files are listed as skipped
 MAX_FILES = 200000
 LONG_LINE = 5000            # a source line this long means generated code
@@ -77,6 +77,7 @@ class Report:
         self.stopped = False    # the listing itself was cut short
         self.busy = False       # another run held the index
         self.note = ""
+        self.unnamed = 0        # files whose name cannot be stored
         self.nested = {}        # repositories inside the tree: source files
         self.waiting = []       # those of them the rest is in, once all
         #                         of the tree's own files are read
@@ -231,7 +232,9 @@ class Index:
                     if os.path.exists(path + extra):
                         os.remove(path + extra)
                 self._open(retry=False)
-                self.note = "the index was unreadable and has been rebuilt"
+                if self.path:           # not one kept in memory after all
+                    self.note = ("the index was unreadable and has been "
+                                 "rebuilt")
                 return
             except OSError:
                 pass
@@ -318,11 +321,17 @@ class Index:
 
         wanted = home(prefix + "/")
         known = {row[0]: row[1:] for row in db.execute(
-            "SELECT path, id, size, mtime, hash FROM files")}
+            "SELECT path, id, size, mtime, note FROM files")}
         todo, later = [], []
         seen = set()
         for rel, size, mtime in listing.files:
             if codemap.language_of(rel) is None:
+                continue
+            try:
+                rel.encode("utf-8")
+            except UnicodeEncodeError:
+                # A name that is not valid Unicode: the index cannot hold it.
+                report.unnamed += 1
                 continue
             report.listed += 1
             seen.add(rel)
@@ -330,7 +339,10 @@ class Index:
             if inside:
                 report.nested[inside] += 1
             old = known.get(rel)
-            if old is None or old[1] != size or old[2] != mtime:
+            # A file that could not be opened is tried again: whatever held
+            # it (another program writing it) may have let go.
+            if old is None or old[1] != size or old[2] != mtime \
+                    or old[3] == "unreadable":
                 (later if inside and inside != wanted else todo).append(
                     (rel, size, mtime))
         gone = [] if report.stopped else [p for p in known if p not in seen]
@@ -359,8 +371,7 @@ class Index:
                     if now > limit or now > batch_end:
                         break
                     rel, size, mtime = todo[position]
-                    self._index_file(rel, size, mtime, known.get(rel), report,
-                                     *next(loaded))
+                    self._index_file(rel, size, mtime, report, *next(loaded))
                     position += 1
                     count += 1
                 db.execute("COMMIT")
@@ -391,9 +402,13 @@ class Index:
             return b"", "unreadable"
         return raw, "large" if len(raw) > MAX_FILE_BYTES else ""
 
-    def _index_file(self, rel, size, mtime, old, report, raw, note):
+    def _index_file(self, rel, size, mtime, report, raw, note):
         db = self.db
         report.read += 1
+        # Looked up here, inside the write transaction: another run may
+        # have stored this file since the tree was compared with the index.
+        old = db.execute("SELECT id, size, mtime, hash FROM files "
+                         "WHERE path = ?", (rel,)).fetchone()
         text, digest = None, ""
         if not note:
             digest = hashlib.sha1(raw).hexdigest()
