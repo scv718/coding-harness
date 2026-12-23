@@ -7,9 +7,9 @@ import sys
 import time
 import uuid
 
-from .context import ContextMeter, cut_to_tokens
+from .context import ContextMeter, cut_to_tokens, estimate_tokens
 from .providers import ToolCall
-from .runs import _acquire_lock, _release_lock
+from .runs import _acquire_lock, _release_lock, save_json
 from .textcalls import recover_tool_calls
 from .tools import (PLATFORM_NAME, execute_tool, get_tool_specs,
                     optional_tools, run_command_internal)
@@ -27,6 +27,9 @@ Rules:
 DEFAULT_COMPACT_CHARS = 240000
 DEFAULT_KEEP_MESSAGES = 12
 TOOL_LOOP_STALL_THRESHOLD = 3
+
+COMPACTED_MARK = "[COMPACTED CONTEXT]"
+INSTRUCTION_MARK = "[USER INSTRUCTION] "
 
 INTERRUPTED_CALL_NOTE = ("ERROR: the run was interrupted before this tool call "
                          "finished. Its effect is unknown - inspect the current "
@@ -157,7 +160,10 @@ class AgentLoop:
                               if allowed_tools is not None else None)
         # Optional tools exist only for an agent whose scope names them.
         tool_ctx.extra_tools = optional_tools(self.allowed_tools)
-        self.checkpoint_path = checkpoint_path
+        # One path, or several that are kept in step.
+        if isinstance(checkpoint_path, str):
+            checkpoint_path = [checkpoint_path]
+        self.checkpoint_paths = list(checkpoint_path or [])
         self.enable_compaction = bool(enable_compaction)
         # With a known context length (num_ctx, in tokens) the loop measures
         # the conversation against that window; an explicit compact_chars
@@ -224,7 +230,7 @@ class AgentLoop:
             total += len(str(m.get("content") or ""))
             for tc in m.get("tool_calls") or []:
                 fn = tc.get("function") or {}
-                total += min(len(str(fn.get("arguments") or "")), 4000) + 40
+                total += len(str(fn.get("arguments") or "")) + 40
             total += 24
         return total
 
@@ -273,10 +279,13 @@ class AgentLoop:
             if est <= self.compact_chars \
                     or len(messages) < self.keep_messages + 3:
                 return False
-            first, idx = 1, max(2, len(messages) - self.keep_messages)
+            # The task stays word for word unless it fills the window itself.
+            first = 2 if self._estimate_chars(messages[:2]) \
+                <= self.compact_chars // 2 else 1
+            idx = max(2, len(messages) - self.keep_messages)
             while idx > 2 and messages[idx].get("role") == "tool":
                 idx -= 1
-            fewest = 3
+            fewest = 2
         old = messages[first:idx]
         tail = messages[idx:]
         if len(old) < fewest or not tail:
@@ -286,7 +295,7 @@ class AgentLoop:
             return False
         replacement = [{
             "role": "user",
-            "content": ("[COMPACTED CONTEXT]\nThe earlier part of this session "
+            "content": (COMPACTED_MARK + "\nThe earlier part of this session "
                         "was summarized:\n\n" + summary +
                         "\n\nContinue the task from here."),
         }]
@@ -299,10 +308,21 @@ class AgentLoop:
         return True
 
     def _summarize(self, old):
+        # A summary made earlier is all that is left of what came before it,
+        # so it goes in whole, ahead of what is cut to size.
+        earlier = ""
+        for index, m in enumerate(old[:2]):
+            if m.get("role") == "user" and \
+                    str(m.get("content")).startswith(COMPACTED_MARK):
+                earlier = str(m["content"])[len(COMPACTED_MARK):].strip()
+                old = old[:index] + old[index + 1:]
+                break
         parts = []
-        for m in old[-80:]:
+        for m in old:
             role = m.get("role")
-            content = str(m.get("content") or "")[:1200]
+            content = str(m.get("content") or "")
+            if not content.startswith(INSTRUCTION_MARK):
+                content = content[:1200]
             calls = m.get("tool_calls")
             if calls:
                 names = ", ".join(
@@ -319,12 +339,18 @@ class AgentLoop:
         if self.compact_by_tokens:
             # The summary request has to fit the same window.
             budget = int(self.meter.compact_tokens * 0.6 / self.meter.ratio)
+            earlier = cut_to_tokens(earlier, budget // 2)
+            budget -= estimate_tokens(earlier)
             cap = min(cap, len(cut_to_tokens(transcript, budget)))
         if len(transcript) > cap:
             head = cap // 3
             transcript = (transcript[:head]
                           + "\n[... middle of the transcript omitted ...]\n"
                           + transcript[len(transcript) - (cap - head):])
+        if earlier:
+            transcript = ("[SUMMARY OF WHAT CAME BEFORE - carry over what "
+                          "still matters]\n" + earlier +
+                          "\n\n[SINCE THEN]\n" + transcript)
         sys_p = ("You compress agent transcripts. Output terse markdown "
                  "with exactly these sections: GOAL, FILES TOUCHED, KEY DECISIONS, "
                  "FACTS AND RULES LEARNED, FAILURES/BLOCKERS, TEST STATUS, "
@@ -338,6 +364,7 @@ class AgentLoop:
                           {"role": "user",
                            "content": "Transcript to compress:\n\n" + transcript}],
                 temperature=0.0, max_tokens=1600)
+            self._accumulate_usage(res.usage or {})
             text = (res.content or "").strip()
             return text or None
         except Exception as exc:
@@ -421,13 +448,16 @@ class AgentLoop:
                     "tools": names, "formats": formats})
 
     def pump_inbox(self, messages):
-        for text in self.drain_inbox():
+        """Add queued user messages to the conversation; how many came."""
+        queued = self.drain_inbox()
+        for text in queued:
             messages.append({"role": "user",
-                             "content": "[USER INSTRUCTION] " + text})
+                             "content": INSTRUCTION_MARK + text})
             self.injected_instructions += 1
             self.log("  [inbox] user instruction injected")
             self._emit({"type": "user_instruction", "turn": self.turns_used,
                         "preview": text[:200]})
+        return len(queued)
 
     def _accumulate_usage(self, usage):
         for key, value in usage.items():
@@ -460,8 +490,7 @@ class AgentLoop:
         return None
 
     def write_checkpoint(self, task_text, status, messages):
-        path = self.checkpoint_path
-        if not path:
+        if not self.checkpoint_paths:
             return
         state = {
             "version": 2,
@@ -481,16 +510,11 @@ class AgentLoop:
             "read_files": list(self.tool_ctx.read_files),
             "messages": messages,
         }
-        try:
-            directory = os.path.dirname(path)
-            if directory:
-                os.makedirs(directory, exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(state, fh, ensure_ascii=False)
-            os.replace(tmp, path)
-        except OSError as exc:
-            self.log("  [checkpoint] write failed: {}".format(exc))
+        for path in self.checkpoint_paths:
+            try:
+                save_json(path, state)
+            except OSError as exc:
+                self.log("  [checkpoint] write failed: {}".format(exc))
 
     def _turn_begins(self):
         """Called before each request, ahead of choosing its tools."""
@@ -521,6 +545,12 @@ class AgentLoop:
                                             or [])
             self.log("[resume] continuing from checkpoint: {} turns used".format(
                 self.turns_used))
+            if self.turns_used >= self.max_turns:
+                # The limit that stopped the earlier run is spent; resuming
+                # is asking for as many turns again.
+                self.max_turns += self.turns_used
+                self.log("[resume] turn limit is now {}".format(
+                    self.max_turns))
             closed = close_dangling_tool_calls(messages, INTERRUPTED_CALL_NOTE)
             if closed:
                 self.log("[resume] {} tool call(s) had no result; marked as "
@@ -614,6 +644,9 @@ class AgentLoop:
             if not result.tool_calls:
                 if content and self.text_completes:
                     objection = self._answer_gate(content)
+                    if not objection and self.turns_used < self.max_turns \
+                            and self.pump_inbox(messages):
+                        continue    # the user added something meanwhile
                     if objection:
                         messages.append({"role": "user", "content": objection})
                         self.log("  (answer sent back: {})".format(
@@ -659,7 +692,11 @@ class AgentLoop:
             self._nudges = 0
             completed_summary = None
             stalled = False
-            for call in result.tool_calls:
+            counted = set()
+            # task_complete speaks for everything else in the same reply, so
+            # it is taken last and the checks see the finished work.
+            for call in sorted(result.tool_calls,
+                               key=lambda c: c.name == "task_complete"):
                 left = deadline - time.time() if deadline is not None else None
                 if left is not None and left <= 0:
                     status = "timeout"
@@ -702,13 +739,18 @@ class AgentLoop:
                 if call.name == "task_complete" and ok:
                     args = call.arguments if isinstance(call.arguments, dict) else {}
                     completed_summary = str(args.get("summary") or "(no summary given)")
-                if self._is_stalled(sig, outcome):
-                    stalled = True
+                # Repeats within one reply are one attempt, not several.
+                if (sig, outcome) not in counted:
+                    counted.add((sig, outcome))
+                    stalled = self._is_stalled(sig, outcome) or stalled
             if status == "timeout":
                 close_dangling_tool_calls(messages, TIMEOUT_CALL_NOTE)
                 final_text = "(stopped: global timeout exceeded mid-tool)"
                 break
             if completed_summary is not None:
+                if self.turns_used < self.max_turns \
+                        and self.pump_inbox(messages):
+                    continue
                 status = "completed"
                 final_text = completed_summary
                 break

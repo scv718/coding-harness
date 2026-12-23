@@ -2,7 +2,9 @@
 
 Security model:
 - binds 127.0.0.1 only, random session token required on every /api call,
-  Host header must be loopback (DNS-rebinding defense), no CORS headers
+  Host header must be loopback (DNS-rebinding defense), no CORS headers;
+  the page itself needs no token and does not contain it - it takes the
+  token from the address the operator opened
 - every spawn request is validated: workdir under allowed roots, model ids
   whitelisted-or-regex, policy/mode/on_complete enums, worktree name pattern,
   task files resolve inside roots; UI values never reach argv unvalidated
@@ -18,6 +20,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import threading
 import time
 from html import escape as html_escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,7 +30,8 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 
 from harness.agents import get_spec          # noqa: E402
-from harness.runs import fold, emit_finished, append_event  # noqa: E402
+from harness.runs import (append_event, emit_finished,  # noqa: E402
+                          emit_started, fold)
 
 AGENT_PY = os.path.join(SCRIPT_DIR, "agent.py")
 
@@ -35,16 +39,19 @@ MODES = {"single", "pipeline", "chat"}
 POLICIES = {"deny", "interactive", "yolo"}
 ON_COMPLETE = {"none", "commit"}
 VARIANTS = {None, "low", "high", "max"}
-NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
-WORKTREE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
-MODEL_RE = re.compile(r"^[A-Za-z0-9._/:\-]{1,120}$")
+# Names that become folders: no leading dot or dash, no trailing dot.
+NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,79}(?<!\.)\Z")
+WORKTREE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}(?<!\.)\Z")
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:\-]{0,119}\Z")
 PHASE_CHECKPOINT_RE = re.compile(r"^checkpoint-([a-z]+)-(\d+)\.json$")
-TERMINAL_STATUSES = {"DONE", "FAILED", "TIMEOUT", "MAX_TURNS",
-                     "INTERRUPTED", "CHANGES_REQUIRED"}
 
 
 class ValidationError(ValueError):
     pass
+
+
+class Conflict(Exception):
+    """The request is fine, but not while another session is at it."""
 
 
 class Config:
@@ -83,6 +90,16 @@ def _resolve_in_roots(path, cfg):
         "path outside allowed roots: {!r} (allowed: {})".format(path, cfg.roots))
 
 
+def _resolve_project(path, cfg):
+    """Where a run worked: under an allowed root, or in a worktree of a
+    repository that is (worktrees stand next to it, see worktree.py)."""
+    base, name = os.path.split(os.path.realpath(str(path)))
+    if name and base.endswith("-worktrees"):
+        _resolve_in_roots(base[:-len("-worktrees")], cfg)
+        return os.path.join(base, name)
+    return _resolve_in_roots(path, cfg)
+
+
 def host_allowed(host):
     """DNS-rebinding guard: Host header must be loopback."""
     host = (host or "").strip().lower()
@@ -104,7 +121,7 @@ def validate_message(text):
 
 def git_diff_readonly(project, cfg):
     """Fixed read-only `git diff`; the only direct exec the server performs."""
-    real = _resolve_in_roots(project, cfg)
+    real = _resolve_project(project, cfg)
     if not os.path.isdir(real):
         raise ValidationError("project directory missing: {}".format(real))
 
@@ -134,6 +151,15 @@ def git_diff_readonly(project, cfg):
             "stat": (prefix + stat)[-20000:], "diff": (prefix + diff)[-150000:]}
 
 
+def _model_id(value, field, cfg):
+    if not isinstance(value, str) or not MODEL_RE.match(value.strip()):
+        raise ValidationError("invalid {}: {!r}".format(field, value))
+    value = value.strip()
+    if cfg.allowed_models is not None and value not in cfg.allowed_models:
+        raise ValidationError("{} {!r} is not whitelisted".format(field, value))
+    return value
+
+
 def validate_spawn(payload, cfg):
     """Turn a JSON body into a validated agent.py argv. Raises ValidationError."""
     if not isinstance(payload, dict):
@@ -150,20 +176,12 @@ def validate_spawn(payload, cfg):
         except KeyError:
             raise ValidationError("unknown agent spec {!r}".format(agent))
 
-    model = _require(payload, "model")
-    if not MODEL_RE.match(model):
-        raise ValidationError("invalid model id")
-    if cfg.allowed_models is not None and model not in cfg.allowed_models:
-        raise ValidationError("model {!r} is not whitelisted".format(model))
+    model = _model_id(_require(payload, "model"), "model", cfg)
 
     fallbacks = payload.get("fallback_models") or []
     if not isinstance(fallbacks, list) or len(fallbacks) > 4:
         raise ValidationError("fallback_models must be a list (max 4)")
-    for fb in fallbacks:
-        if not isinstance(fb, str) or not MODEL_RE.match(fb.strip()):
-            raise ValidationError(
-                "invalid fallback model id: {!r}".format(fb))
-    fallbacks = [fb.strip() for fb in fallbacks]
+    fallbacks = [_model_id(fb, "fallback model", cfg) for fb in fallbacks]
 
     policy = payload.get("policy", "deny")
     if policy not in POLICIES:
@@ -198,7 +216,7 @@ def validate_spawn(payload, cfg):
 
     run_id = payload.get("run_id") or "web-{}-{}".format(
         time.strftime("%Y%m%d-%H%M%S"), secrets.token_hex(3))
-    if not NAME_RE.match(run_id):
+    if not isinstance(run_id, str) or not NAME_RE.match(run_id):
         raise ValidationError("run_id allows [A-Za-z0-9._-] up to 80 chars")
 
     task_text = payload.get("task")
@@ -259,10 +277,8 @@ def validate_spawn(payload, cfg):
         for role in ("planner", "implementer", "reviewer"):
             role_model = payload.get(role + "_model")
             if role_model:
-                if not isinstance(role_model, str) \
-                        or not MODEL_RE.match(role_model.strip()):
-                    raise ValidationError("invalid {}_model".format(role))
-                argv += ["--{}-model".format(role), role_model.strip()]
+                argv += ["--{}-model".format(role),
+                         _model_id(role_model, role + "_model", cfg)]
         argv += ["--review-rounds", str(review_rounds)]
 
     worktree = payload.get("worktree")
@@ -344,6 +360,47 @@ class HarnessServer(ThreadingHTTPServer):
         super().__init__(addr, handler)
         self.cfg = cfg
         self.jobs = {}
+        self.lock = threading.RLock()       # starting and settling sessions
+
+
+def _last_console_line(run_dir):
+    try:
+        with open(os.path.join(run_dir, "console.log"), "rb") as fh:
+            fh.seek(max(0, os.path.getsize(fh.name) - 4000))
+            lines = fh.read().decode("utf-8", errors="replace").split("\n")
+    except OSError:
+        return ""
+    return next((ln.strip() for ln in reversed(lines) if ln.strip()), "")
+
+
+def settle_job(cfg, run_id, job, status="failed", error=None):
+    """Write the end of a session whose process is gone without having
+    written it: it never started, crashed, or was stopped by force."""
+    if job.get("settled"):
+        return
+    view = fold(cfg.index_path).get(run_id, {})
+    if "ended_at" not in view:
+        run_dir = os.path.join(cfg.runs_dir, run_id)
+        if error is None:
+            error = "exit code {}: {}".format(
+                job["proc"].returncode, _last_console_line(run_dir))
+        meta = job["meta"]
+        known = {"type_": {"single": "coding_agent"}.get(
+                     meta.get("mode"), meta.get("mode") or "-"),
+                 "agent": meta.get("agent") or "-",
+                 "model": meta.get("model") or "-",
+                 "provider": cfg.provider, "project": meta.get("workdir")}
+        try:
+            if "started_at" not in view:
+                emit_started(cfg.index_path, run_id=run_id, **known)
+            emit_finished(
+                cfg.index_path, run_id=run_id, result_status=status,
+                error=error, artifacts=[
+                    name for name in ("checkpoint.json", "events.jsonl")
+                    if os.path.isfile(os.path.join(run_dir, name))])
+        except (OSError, TimeoutError):
+            return              # the next look at the sessions tries again
+    job["settled"] = True
 
 
 def make_handler(cfg):
@@ -366,7 +423,8 @@ def make_handler(cfg):
             auth = self.headers.get("X-Harness-Token", "")
             qs = parse_qs(urlparse(self.path).query)
             supplied = auth or (qs.get("token") or [""])[0]
-            return secrets.compare_digest(supplied, cfg.token)
+            return secrets.compare_digest(supplied.encode("utf-8"),
+                                          cfg.token.encode("utf-8"))
 
         def _read_body(self, limit=1024 * 1024):
             length = int(self.headers.get("Content-Length") or 0)
@@ -490,11 +548,17 @@ def make_handler(cfg):
                 return self._send_json({"error": "not found"}, 404)
             except ValidationError as exc:
                 return self._send_json({"error": str(exc)}, 400)
+            except Conflict as exc:
+                return self._send_json({"error": str(exc)}, 409)
             except Exception as exc:
                 return self._send_json({"error": repr(exc)}, 500)
 
         # --------------------------------------------------------- actions
         def _api_state(self):
+            for rid, job in list(self.server.jobs.items()):
+                if job["proc"].poll() is not None:
+                    with self.server.lock:
+                        settle_job(cfg, rid, job)
             runs = fold(cfg.index_path)
             rows = sorted(runs.values(),
                           key=lambda r: r.get("started_at") or "",
@@ -614,6 +678,26 @@ def make_handler(cfg):
                 "profile_enforced": profile.get("test_gate_enforced", None),
             })
 
+        def _alive(self, run_id):
+            job = self.server.jobs.get(run_id)
+            return bool(job and job["proc"].poll() is None)
+
+        def _refuse_if_busy(self, origin, meta):
+            """Two agents must not work on one conversation, or in one
+            worktree, at the same time."""
+            for rid, job in list(self.server.jobs.items()):
+                if not self._alive(rid):
+                    continue
+                other = job["meta"]
+                if origin and origin in (rid, other.get("origin")):
+                    raise Conflict("session {} is still at work on this; "
+                                   "stop it first".format(rid))
+                if meta.get("worktree") and all(
+                        meta.get(k) == other.get(k)
+                        for k in ("workdir", "worktree")):
+                    raise Conflict("worktree {!r} is in use by session "
+                                   "{}".format(meta["worktree"], rid))
+
         def _api_spawn(self, payload):
             argv, meta = validate_spawn(payload, cfg)
             pid = self._spawn_argv(argv, meta)
@@ -621,9 +705,17 @@ def make_handler(cfg):
                              "pid": pid, "argv": argv})
 
         def _spawn_argv(self, argv, meta):
+            with self.server.lock:
+                self._refuse_if_busy(meta.get("origin"), meta)
+                return self._start(argv, meta)
+
+        def _start(self, argv, meta):
             run_id = meta["run_id"]
             run_dir = os.path.join(cfg.runs_dir, run_id)
-            os.makedirs(run_dir, exist_ok=True)
+            try:
+                os.makedirs(run_dir)
+            except FileExistsError:
+                raise ValidationError("run_id {!r} is taken".format(run_id))
             log_path = os.path.join(run_dir, "console.log")
             log_fh = open(log_path, "ab")
             proc = subprocess.Popen(
@@ -648,7 +740,7 @@ def make_handler(cfg):
                     pass
             self.server.jobs[run_id] = {
                 "proc": proc, "argv": argv, "log_fh": log_fh,
-                "started": time.time(),
+                "started": time.time(), "meta": meta,
             }
             return proc.pid
 
@@ -661,78 +753,71 @@ def make_handler(cfg):
                 job["log_fh"].close()
             except OSError:
                 pass
-            view = fold(cfg.index_path).get(run_id, {})
-            if view.get("status") not in TERMINAL_STATUSES:
-                try:
-                    emit_finished(cfg.index_path, run_id=run_id,
-                                  result_status="interrupted",
-                                  error="stopped via UI")
-                except (OSError, TimeoutError):
-                    pass
-            self.server.jobs.pop(run_id, None)
+            with self.server.lock:
+                settle_job(cfg, run_id, job, "interrupted", "stopped via UI")
+                self.server.jobs.pop(run_id, None)
             self._send_json({"ok": True, "graceful": graceful,
                              "exit_code": job["proc"].returncode})
 
-        def _fresh_run_id(base):
-            return "{}-{}".format(base[:60], secrets.token_hex(3))
-
-        def _api_retry(self, old_run_id):
+        def _again(self, old_run_id, new_id, note):
+            """argv and session data for running an earlier session's launch
+            once more; None when it was not started from here."""
             launch = self._load_session_json(old_run_id, "launch.json")
             if not isinstance(launch, dict):
-                return self._send_json(
-                    {"error": "launch.json missing (not spawned by UI)"}, 404)
-            argv = [a for a in launch.get("argv", [])]
+                return None, None
+            argv = list(launch.get("argv", []))
             if "--resume" in argv:
                 idx = argv.index("--resume")
                 del argv[idx:idx + 2]
-            new_id = _fresh_run_id(old_run_id)
             if "--run-id" in argv:
-                idx = argv.index("--run-id")
-                argv[idx + 1] = new_id
+                argv[argv.index("--run-id") + 1] = new_id
             else:
                 argv += ["--run-id", new_id]
-            pid = self._spawn_argv(argv, {"run_id": new_id,
-                                          "title": (launch.get("title") or "")
-                                          + " (retry)"})
+            meta = self._load_session_json(old_run_id, "session.json")
+            meta = dict(meta if isinstance(meta, dict) else {})
+            meta.update(run_id=new_id, origin=meta.get("origin") or old_run_id,
+                        title=(launch.get("title") or "") + note)
+            return argv, meta
+
+        def _api_retry(self, old_run_id):
+            new_id = _fresh_run_id(old_run_id)
+            argv, meta = self._again(old_run_id, new_id, " (retry)")
+            if argv is None:
+                return self._send_json(
+                    {"error": "launch.json missing (not spawned by UI)"}, 404)
+            pid = self._spawn_argv(argv, meta)
             self._send_json({"ok": True, "run_id": new_id, "pid": pid,
                              "retried_from": old_run_id})
 
         def _api_resume(self, old_run_id):
-            launch = self._load_session_json(old_run_id, "launch.json")
-            if not isinstance(launch, dict):
+            new_id = _fresh_run_id(old_run_id) + "-resume"
+            argv, meta = self._again(old_run_id, new_id, " (resumed)")
+            if argv is None:
                 return self._send_json(
                     {"error": "launch.json missing (not spawned by UI)"}, 404)
+            if meta.get("mode") == "chat":
+                raise Conflict("a chat session cannot be resumed from here; "
+                               "use agent.py --mode chat --resume")
             checkpoint = os.path.join(cfg.runs_dir, old_run_id,
                                       "checkpoint.json")
             if not os.path.isfile(checkpoint):
                 return self._send_json({"error": "checkpoint.json missing"},
                                        404)
-            argv = [a for a in launch.get("argv", [])]
-            if "--resume" in argv:
-                idx = argv.index("--resume")
-                del argv[idx:idx + 2]
-            new_id = _fresh_run_id(old_run_id) + "-resume"
-            if "--run-id" in argv:
-                idx = argv.index("--run-id")
-                argv[idx + 1] = new_id
-            else:
-                argv += ["--run-id", new_id]
             argv += ["--resume", checkpoint]
-            pid = self._spawn_argv(argv, {"run_id": new_id,
-                                          "title": (launch.get("title") or "")
-                                          + " (resumed)"})
+            pid = self._spawn_argv(argv, meta)
             self._send_json({"ok": True, "run_id": new_id, "pid": pid,
                              "resumed_from": old_run_id})
 
         def _api_message(self, rid, body):
             if not NAME_RE.match(rid):
                 raise ValidationError("bad session id")
-            job = self.server.jobs.get(rid)
-            alive = bool(job and job["proc"].poll() is None)
-            if not alive:
+            if not self._alive(rid):
                 return self._send_json(
                     {"error": "session is not running; use resume, then "
                               "send the message again"}, 409)
+            if self.server.jobs[rid]["meta"].get("mode") == "chat":
+                raise Conflict("a chat session answers its opening message "
+                               "only")
             text = validate_message((body or {}).get("text"))
             inbox = os.path.join(cfg.runs_dir, rid, "inbox.jsonl")
             append_event(inbox, {"text": text})
@@ -742,7 +827,7 @@ def make_handler(cfg):
             ui_path = os.path.join(SCRIPT_DIR, "ui.html")
             try:
                 with open(ui_path, "r", encoding="utf-8") as fh:
-                    html = fh.read().replace("__TOKEN__", cfg.token).replace(
+                    html = fh.read().replace(
                         "__DEFAULT_MODEL__",
                         html_escape(cfg.default_model or "stealth/ox-alpha"))
             except OSError:
@@ -819,9 +904,10 @@ def main(argv=None):
     except KeyboardInterrupt:
         pass
     finally:
-        for job in server.jobs.values():
+        for run_id, job in list(server.jobs.items()):
             if job["proc"].poll() is None:
                 stop_process(job["proc"], grace=3.0)
+                settle_job(cfg, run_id, job, "interrupted", "server stopped")
     return 0
 
 

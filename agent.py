@@ -29,7 +29,8 @@ from harness.profile import load_profile, load_toml
 from harness.providers import ProviderError, build_provider
 from harness.router import ModelRouter
 from harness.sandbox import Sandbox, SandboxViolation
-from harness.tools import TASK_COMPLETE_SHORT, ToolContext, optional_tools
+from harness.tools import (TASK_COMPLETE_SHORT, ToolContext, optional_tools,
+                           withheld_variables)
 from harness.agents import (FACT_CHECKS, ContextPolicy, get_spec, load_checks,
                             load_guide, reviews_drafts, spec_names,
                             spec_with_options)
@@ -201,6 +202,45 @@ def load_task_text(args, parser):
     if not parts:
         parser.error("provide --task and/or --task-file")
     return "\n\n".join(parts).strip()
+
+
+def load_checkpoint(args, parser):
+    """The state --resume goes on from, or None without --resume."""
+    if not args.resume:
+        return None
+    if args.mode == "pipeline":
+        parser.error("--resume cannot be used with --mode pipeline; run the "
+                     "task again")
+    try:
+        with open(args.resume, "r", encoding="utf-8") as fh:
+            state = json.load(fh)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, "error: cannot load checkpoint: {}\n".format(exc))
+    if not isinstance(state, dict) or not state.get("messages"):
+        parser.exit(1, "error: {} is not a checkpoint of a run\n".format(
+            args.resume))
+    saved = "chat" if state.get("type") == "chat" else "single"
+    if saved != args.mode:
+        parser.error("{} was saved by --mode {}; resume it with that "
+                     "mode".format(args.resume, saved))
+    return state
+
+
+def finish_worktree(args, result, worktree_root, main_repo):
+    """Commit and merge as asked for. A run whose work did not get where it
+    was asked to go does not count as completed. Returns notes to show."""
+    if not result.success or not (args.on_complete == "commit"
+                                  or args.merge_after_success):
+        return []
+    notes, ok = worktree.finalize_success(
+        worktree_root, result.final_text,
+        do_commit=(args.on_complete == "commit"),
+        main_repo=main_repo, do_merge=args.merge_after_success)
+    if not ok:
+        result.status = "finalize_failed"
+        if hasattr(result, "phases"):
+            result.success = False
+    return notes
 
 
 def load_run_options(args, parser):
@@ -432,6 +472,11 @@ def main(argv=None):
     install_stop_handlers()
     task_text = None if args.mode == "chat" else load_task_text(args, parser)
     run_options = load_run_options(args, parser)
+    resume_state = load_checkpoint(args, parser)
+    if (args.on_complete == "commit" or args.merge_after_success) \
+            and not args.worktree:
+        parser.error("--on-complete commit and --merge-after-success need "
+                     "--worktree")
 
     run_dir = None
     run_id = None
@@ -494,6 +539,10 @@ def main(argv=None):
     ctx.policy = CommandPolicy(mode=resolve_policy_mode(args),
                                workdir=sandbox.root)
     ctx.profile = profile
+    withheld = withheld_variables()
+    if withheld and args.mode != "chat":
+        print("[harness] commands do not see: {} (HARNESS_PASS_ENV=NAME,... "
+              "to pass one on)".format(", ".join(withheld)))
     if profile:
         print("[harness] profile: {} (test gate {})".format(
             os.path.basename(profile.path),
@@ -582,21 +631,14 @@ def main(argv=None):
                 "chat": "chat"}[args.mode]
     agent_label = spec.name if spec else ("pipeline" if args.mode == "pipeline" else "-")
 
-    if args.resume:
-        checkpoint_path = args.resume
-    elif args.no_checkpoint or run_dir is None:
-        checkpoint_path = None
-    else:
-        checkpoint_path = os.path.join(run_dir, "checkpoint.json")
-
-    resume_state = None
-    if args.resume:
-        try:
-            with open(args.resume, "r", encoding="utf-8") as fh:
-                resume_state = json.load(fh)
-        except (OSError, ValueError) as exc:
-            print("error: cannot load checkpoint: {}".format(exc), file=sys.stderr)
-            return 1
+    checkpoint_path = []
+    if not args.no_checkpoint and run_dir is not None:
+        checkpoint_path.append(os.path.join(run_dir, "checkpoint.json"))
+        # The checkpoint a run goes on from is kept in step with its own, so
+        # giving the same --resume again goes on from the latest state.
+        if args.resume and os.path.abspath(args.resume) \
+                != os.path.abspath(checkpoint_path[0]):
+            checkpoint_path.append(args.resume)
 
     common = dict(max_turns=eff_max_turns,
                   total_timeout=args.timeout or None,
@@ -633,7 +675,9 @@ def main(argv=None):
         print("model chain   : {} -> {}".format(primary_model, ", ".join(fallbacks) or "-"))
         print("mode          : {} (agent: {})".format(args.mode, agent_label))
         print("policy        : {}".format(ctx.policy.mode))
-        print("checkpoint    : {}".format(checkpoint_path or "(disabled)"))
+        print("checkpoint    : {}".format(
+            "(disabled)" if args.no_checkpoint else
+            "checkpoint.json in the run folder"))
         if eff_num_ctx:
             meter = ContextMeter(eff_num_ctx, args.max_tokens)
             print("context       : num_ctx {} -> compact at {}".format(
@@ -677,6 +721,7 @@ def main(argv=None):
                             temperature=eff_temperature,
                             max_tokens=args.max_tokens,
                             num_ctx=eff_num_ctx,
+                            resume_state=resume_state,
                             first_message=(args.task or None),
                             non_interactive=not sys.stdin.isatty(),
                             event_sink=logger)
@@ -723,20 +768,20 @@ def main(argv=None):
             phases = None
             _dump_json(os.path.join(run_dir, "transcript.json"),
                        loop.messages)
+        finish_notes = finish_worktree(args, result, sandbox.root,
+                                       main_repo_root)
     except KeyboardInterrupt:
         print("\ninterrupted by user (checkpoint saved)", file=sys.stderr)
         logger.close()
         if run_id:
-            _dump_json(os.path.join(run_dir, "final.json"),
-                       {"status": "interrupted", "success": False,
-                        "final_text": "(interrupted before finishing)"})
-            try:
-                emit_finished(index_path, run_id=run_id,
-                              result_status="interrupted",
-                              artifacts=_artifacts(run_dir))
-            except (OSError, TimeoutError):
-                pass
+            _record_cut_short(run_dir, index_path, run_id, "interrupted",
+                              "(interrupted before finishing)")
         return 130
+    except Exception as exc:
+        if run_id:
+            _record_cut_short(run_dir, index_path, run_id, "failed",
+                              "(stopped by an error: {!r})".format(exc))
+        raise
     finally:
         logger.close()
 
@@ -759,20 +804,12 @@ def main(argv=None):
                           result_status=result.status,
                           tokens=result.usage or None,
                           duration=result.elapsed_seconds,
-                          artifacts=_artifacts(run_dir))
+                          artifacts=_artifacts(run_dir),
+                          error=("; ".join(finish_notes)
+                                 if result.status == "finalize_failed"
+                                 else None))
         except (OSError, TimeoutError) as exc:
             print("[warn] run-index write failed: {}".format(exc), file=sys.stderr)
-
-    finish_notes = []
-    if result.success and (args.on_complete == "commit" or args.merge_after_success):
-        if not worktree_branch:
-            finish_notes.append("--on-complete/--merge require --worktree")
-        else:
-            finish_notes.extend(worktree.finalize_success(
-                sandbox.root, result.final_text,
-                do_commit=(args.on_complete == "commit"),
-                main_repo=main_repo_root,
-                do_merge=args.merge_after_success))
 
     final = {
         "status": result.status,
@@ -802,6 +839,16 @@ def main(argv=None):
                 "interrupted": 130}.get(
             result.status, 3 if result.status == "timeout" else 4)
     return 0
+
+
+def _record_cut_short(run_dir, index_path, run_id, status, text):
+    _dump_json(os.path.join(run_dir, "final.json"),
+               {"status": status, "success": False, "final_text": text})
+    try:
+        emit_finished(index_path, run_id=run_id, result_status=status,
+                      artifacts=_artifacts(run_dir))
+    except (OSError, TimeoutError):
+        pass
 
 
 def _dump_json(path, data):

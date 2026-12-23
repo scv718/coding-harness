@@ -751,6 +751,25 @@ def edit_lines(ctx, path, edits, repo=None):
     return result
 
 
+SECRET_NAME_RE = re.compile(
+    r"(?:^|_)(?:(?:API)?KEY|SECRET|TOKEN|PAT)$|_(?:PASS|PWD)$|PASSW(?:OR)?D$|"
+    r"PRIVATE_KEY", re.IGNORECASE)
+# An address with a password in it: postgres://name:password@host/db
+SECRET_VALUE_RE = re.compile(r"://[^/\s:@]*:[^/\s@]+@")
+
+
+def withheld_variables(environ=None):
+    """Names of environment variables commands do not get to see: whatever a
+    command prints goes to the model. HARNESS_PASS_ENV names exceptions."""
+    environ = os.environ if environ is None else environ
+    passed = {name.strip().upper() for name in
+              environ.get("HARNESS_PASS_ENV", "").split(",")}
+    return sorted(name for name, value in environ.items()
+                  if (SECRET_NAME_RE.search(name)
+                      or SECRET_VALUE_RE.search(value))
+                  and name.upper() not in passed)
+
+
 def run_command_internal(ctx, command, timeout_sec=None):
     pol = getattr(ctx, "policy", None)
     if pol is not None:
@@ -769,6 +788,8 @@ def run_command_internal(ctx, command, timeout_sec=None):
     if deadline is not None:
         budget = max(1, min(budget, int(deadline - time.time())))
     env = dict(os.environ)
+    for name in withheld_variables(env):
+        del env[name]
     prof = getattr(ctx, "profile", None)
     if prof is not None and getattr(prof, "env", None):
         env.update({str(k): str(v) for k, v in prof.env.items()})

@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Offline self-test: drives the real agent loop and tools with a scripted
 fake model against a throwaway git repo. No network, no API key needed."""
+import contextlib
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -18,7 +22,7 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 from harness.loop import AgentLoop
-from harness.pipeline import run_pipeline
+from harness.pipeline import _parse_verdict, run_pipeline
 from harness.policy import CommandPolicy
 from harness.profile import Profile
 from harness.providers import (ChatResult, ProviderError, ToolCall,
@@ -33,6 +37,7 @@ from harness.chat import run_chat
 from harness.runs import append_event, emit_finished, emit_started, fold
 from harness import runs as runs_cli
 from harness import worktree
+import agent as run_driver
 import server as ui_server
 
 APP_BUGGY = "def add(a, b):\n    return a - b  # BUG\n"
@@ -353,6 +358,27 @@ def scenario_compaction(base):
                 if i == 0 or flat[i - 1].get("role") != "assistant":
                     orphan = True
         report("  no orphaned tool messages after compaction", not orphan)
+
+        shown = []
+
+        class Summarizer(FakeProvider):
+            def chat(self, *, messages, **_):
+                shown.append(messages[1]["content"])
+                return assistant("GOAL: go on")
+
+        task = "x" * 1500 + " never touch billing"
+        earlier = "[COMPACTED CONTEXT]\n" + "y" * 1500 + " use sqlite"
+        messages = [{"role": "system", "content": "s"},
+                    {"role": "user", "content": task},
+                    {"role": "user", "content": earlier}]
+        messages += [{"role": "assistant", "content": "z" * 900}] * 20
+        loop = AgentLoop(Summarizer([]), "m", ctx, quiet=True,
+                         compact_chars=9000, keep_messages=4)
+        done = loop.maybe_compact(messages)
+        report("  the task stays word for word, an earlier summary goes in "
+               "whole", done and messages[1]["content"] == task
+               and "use sqlite" in shown[0]
+               and loop.usage.get("prompt_tokens") == 10)
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -447,6 +473,40 @@ def scenario_policy(base):
                              {"command": "rm -rf ../elsewhere"})
         report("  delete aimed above the working directory denied",
                out6.startswith("ERROR: command denied"), out6[:70])
+
+        def judged(command):
+            decision = ctx.policy.check(command)
+            return ("denied" if not decision.allowed else
+                    "ask" if decision.needs_approval else "ok")
+
+        outside = ("C:\\Users\\Public\\x" if os.name == "nt"
+                   else "/etc/cron.d/x")
+        home = "%USERPROFILE%\\x" if os.name == "nt" else "$HOME/x"
+        wrong = [(command, judged(command)) for command, expected in (
+            ("git -C . --no-pager reset --hard", "ask"),
+            ("git -c a=b push --force", "ask"),
+            ("git branch -D main", "ask"),
+            ("git branch --show-current", "ok"),
+            ("git rm --cached app.py", "ok"),
+            ("echo x > " + home, "denied"),
+            ("cp app.py " + outside, "denied"),
+            ("mv app.py " + outside, "denied"),
+            ("cd .. && cp a b", "denied"),
+            ("cp {} app.py".format(outside), "ok"),
+            ("mkdir sub && cd sub && cp ../app.py .", "ok"),
+        ) if judged(command) != expected]
+        report("  git options, variables and copies do not get around it",
+               not wrong, str(wrong) if wrong else "")
+
+        with mock.patch.dict(os.environ, {"CUSTOM_API_KEY": "k-123",
+                                          "GITHUB_PAT": "k-123",
+                                          "DB_URL": "pg://me:k-123@db/x",
+                                          "PLAIN_SETTING": "s-456"}):
+            seen = dispatch_tool(ctx, "run_command", {
+                "command": '"{}" -c "import os; print(sorted(os.environ.'
+                           'items()))"'.format(sys.executable)})
+        report("  commands do not see API keys",
+               "s-456" in seen and "k-123" not in seen)
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -467,16 +527,63 @@ def scenario_worktree_finalize(base):
             text = fh.read()
         with open(app, "w", encoding="utf-8") as fh:
             fh.write(text.replace("return a - b  # BUG", "return a + b"))
-        notes = worktree.finalize_success(wt_path, "fixed add()",
-                                          do_commit=True, main_repo=repo,
-                                          do_merge=True)
+        notes, landed = worktree.finalize_success(
+            wt_path, "fixed add()", do_commit=True, main_repo=repo,
+            do_merge=True)
         merged = subprocess.run(["git", "-C", repo, "log", "--oneline", "-2"],
                                 capture_output=True, text=True).stdout
         with open(os.path.join(repo, "app.py"), encoding="utf-8") as fh:
             main_fixed = "return a + b" in fh.read()
         report("  commit + merge landed on main checkout",
-               len(notes) >= 2 and main_fixed and "Merge" in merged,
-               "; ".join(notes))
+               landed and len(notes) >= 2 and main_fixed
+               and "Merge" in merged, "; ".join(notes))
+
+        def git(where, *args):
+            return subprocess.run(["git", "-C", where] + list(args),
+                                  capture_output=True, text=True).stdout
+
+        # The user is in the middle of a merge of their own in the main
+        # checkout, and the project's commit hook turns the agent's work down.
+        git(repo, "checkout", "-qb", "theirs", "HEAD~1")
+        with open(os.path.join(repo, "app.py"), "a", encoding="utf-8") as fh:
+            fh.write("# theirs\n")
+        git(repo, "commit", "-qam", "theirs")
+        git(repo, "checkout", "-q", "-")
+        git(repo, "merge", "theirs")
+        with open(os.path.join(repo, "app.py"), "w", encoding="utf-8") as fh:
+            fh.write("resolved by hand\n")
+        with open(os.path.join(wt_path, "new.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("x = 1\n")
+        git(wt_path, "add", "new.py")
+        git(wt_path, "commit", "-qm", "more work")
+        notes, landed = worktree.finalize_success(wt_path, main_repo=repo,
+                                                  do_merge=True)
+        with open(os.path.join(repo, "app.py"), encoding="utf-8") as fh:
+            kept = fh.read() == "resolved by hand\n"
+        report("  an unfinished merge in the main checkout is left alone",
+               not landed and kept
+               and bool(git(repo, "rev-parse", "-q", "--verify",
+                            "MERGE_HEAD")), "; ".join(notes)[:60])
+
+        git(repo, "merge", "--abort")
+        hook = os.path.join(repo, ".git", "hooks", "pre-commit")
+        os.makedirs(os.path.dirname(hook), exist_ok=True)
+        with open(hook, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("#!/bin/sh\necho lint failed >&2\nexit 1\n")
+        os.chmod(hook, 0o755)
+        with open(os.path.join(wt_path, "new.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("x = 2\n")
+        head = git(repo, "rev-parse", "HEAD")
+        args = run_driver.build_parser().parse_args(
+            ["--workdir", repo, "--worktree", "wt-a", "--on-complete", "commit",
+             "--merge-after-success"])
+        outcome = run_driver.SimpleResult("completed", "done", 1, {}, 0.1)
+        notes = run_driver.finish_worktree(args, outcome, wt_path, repo)
+        report("  a commit that fails is not merged and fails the run",
+               not outcome.success and git(repo, "rev-parse", "HEAD") == head
+               and "lint failed" in notes[0], "; ".join(notes)[:60])
         worktree.remove_worktree(repo, "wt-a", force=True)
         return True
     except Exception as exc:
@@ -514,6 +621,18 @@ def scenario_profile_gate(base):
         report(name, result.success and bool(gate_blocks) and prompt_has_profile,
                "status={} blocked={} profile_in_prompt={}".format(
                    result.status, bool(gate_blocks), prompt_has_profile))
+
+        secret = os.path.join(base, "outside-rules.md")
+        with open(secret, "w", encoding="utf-8") as fh:
+            fh.write("not for the model")
+        with open(os.path.join(ctx.sandbox.root, "RULES.md"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("use tabs")
+        section = Profile("p", {"rules_files": [
+            "RULES.md", "../outside-rules.md", secret]}).prompt_section(
+                ctx.sandbox.root)
+        report("  rule files outside the project are not read",
+               "use tabs" in section and "not for the model" not in section)
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -746,6 +865,15 @@ def scenario_chat_session(base):
                "turns={} roles={}".format(info["turns"], history_roles))
         report("  no tools offered to provider",
                echo.tools_seen == [None, None])
+
+        more = run_chat(echo, model="m1", system_prompt="you are chat",
+                        output_fn=outputs.append, checkpoint_path=cp,
+                        first_message="third message", non_interactive=True,
+                        resume_state=state)
+        report("  a resumed chat goes on from where it was",
+               more["turns"] == 3 and [m["content"] for m in more["messages"]
+                                       if m["role"] == "user"]
+               == ["hello world", "second message", "third message"])
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
@@ -978,10 +1106,212 @@ def scenario_inbox(base):
                result.success and injected
                and loop.injected_instructions == 1,
                "injected={}".format(loop.injected_instructions))
+
+        class LateUser(FakeProvider):
+            def chat(self, **kwargs):
+                if len(self.chat_calls) == 0:
+                    append_event(inbox, {"text": "and the README"})
+                return super().chat(**kwargs)
+
+        provider = LateUser([
+            assistant(tool_calls=[call("task_complete",
+                                       {"summary": "first"}, "l1")]),
+            assistant(tool_calls=[call("task_complete",
+                                       {"summary": "second"}, "l2")]),
+        ])
+        result = AgentLoop(provider, "fake/model", ctx, max_turns=5,
+                           quiet=True, inbox_path=inbox).run("do the task")
+        report("  one sent during the last turn is still acted on",
+               result.success and result.final_text == "second"
+               and "and the README" in provider.chat_calls[1][-1]["content"])
         return True
     except Exception as exc:
         report(name, False, "exception: {!r}".format(exc))
         return False
+
+
+def scenario_review_verdict(base):
+    name = "review verdict: the last verdict line counts"
+    try:
+        wrong = [text for expected, text in (
+            ("CHANGES_REQUIRED", "I cannot give VERDICT: LGTM here.\n\n"
+                                 "VERDICT: CHANGES_REQUIRED\n1. fix it"),
+            ("CHANGES_REQUIRED", "VERDICT: LGTM\nWait, a test fails.\n"
+                                 "VERDICT: CHANGES_REQUIRED\n1. fix it"),
+            ("LGTM", "All tests pass.\n\n**VERDICT:** **LGTM**"),
+            ("LGTM", "VERDICT: LGTM (task done, tests pass)"),
+            ("CHANGES_REQUIRED", "VERDICT: LGTM or CHANGES_REQUIRED"),
+        ) if _parse_verdict(text)[0] != expected]
+        verdict, passed_on = _parse_verdict("The --json flag is missing.")
+        report(name, not wrong and verdict == "CHANGES_REQUIRED"
+               and "--json flag is missing" in passed_on, str(wrong or ""))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_one_reply(base):
+    name = "several calls in one reply"
+    try:
+        ctx = ToolContext(Sandbox(make_sample_repo(base)))
+        same = [call("read_file", {"path": "app.py"}, "s{}".format(i))
+                for i in range(3)]
+        result = AgentLoop(FakeProvider([
+            assistant(tool_calls=same),
+            assistant(tool_calls=[call("task_complete", {"summary": "ok"},
+                                       "s9")]),
+        ]), "fake/model", ctx, quiet=True).run("look")
+        report(name + ": repeats are not a stalled loop",
+               result.success, result.status)
+
+        gate = TaskCompletePolicy(test_commands=[
+            '"{}" -c "import os,sys; sys.exit(os.path.exists(\'broken\'))"'
+            .format(sys.executable)])
+        result = AgentLoop(FakeProvider([
+            assistant(tool_calls=[
+                call("task_complete", {"summary": "verified"}, "t1"),
+                call("write_file", {"path": "broken", "content": "x"}, "t2")]),
+            assistant(content="stuck"),
+        ]), "fake/model", ctx, quiet=True, max_turns=1,
+            completion_policy=gate).run("write")
+        report("  the checks run after the last edit of the reply",
+               result.status == "max_turns", result.status)
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_resume_rules(base):
+    name = "resume: a spent turn limit is given again"
+    try:
+        ctx = ToolContext(Sandbox(make_sample_repo(base)))
+        first = os.path.join(base, "limit-a.json")
+        second = os.path.join(base, "limit-b.json")
+        looked = assistant(tool_calls=[call("list_files", {}, "r1")])
+        AgentLoop(FakeProvider([looked]), "fake/model", ctx, quiet=True,
+                  max_turns=1, checkpoint_path=first).run("task")
+        with open(first, encoding="utf-8") as fh:
+            state = json.load(fh)
+        result = AgentLoop(FakeProvider([
+            assistant(tool_calls=[call("task_complete", {"summary": "ok"},
+                                       "r2")])]),
+            "fake/model", ctx, quiet=True, max_turns=1,
+            checkpoint_path=[second, first]).run("task", resume_state=state)
+        saved = []
+        for path in (first, second):
+            with open(path, encoding="utf-8") as fh:
+                saved.append(json.load(fh)["status"])
+        report(name, state["status"] == "max_turns" and result.success
+               and saved == ["completed", "completed"],
+               "{} {}".format(result.status, saved))
+
+        parser = run_driver.build_parser()
+        refused = []
+        for mode in ("pipeline", "chat"):
+            args = parser.parse_args(["--workdir", base, "--mode", mode,
+                                      "--resume", first])
+            try:
+                with open(os.devnull, "w") as quiet, \
+                        contextlib.redirect_stderr(quiet):
+                    run_driver.load_checkpoint(args, parser)
+            except SystemExit:
+                refused.append(mode)
+        report("  a checkpoint of another mode is refused, not overwritten",
+               refused == ["pipeline", "chat"], str(refused))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_server_sessions(base):
+    name = "ui server: the page does not hand out the token"
+    root = os.path.realpath(make_sample_repo(base))
+    cfg = ui_server.Config(token="tok-secret", roots=[root],
+                           runs_dir=os.path.join(base, "ui-runs"),
+                           allowed_models=["m/ok"])
+    stand_in = os.path.join(base, "stand_in_agent.py")
+    with open(stand_in, "w", encoding="utf-8") as fh:
+        fh.write("import sys, time\n"
+                 "if 'fail' in sys.argv: sys.exit('no api key')\n"
+                 "time.sleep(60)\n")
+    server = ui_server.HarnessServer(("127.0.0.1", 0),
+                                     ui_server.make_handler(cfg), cfg)
+    real_agent, ui_server.AGENT_PY = ui_server.AGENT_PY, stand_in
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def ask(path, body=None, token="tok-secret"):
+        request = urllib.request.Request(
+            "http://127.0.0.1:{}{}".format(server.server_port, path),
+            data=None if body is None else json.dumps(body).encode("utf-8"),
+            headers={"X-Harness-Token": token} if token else {})
+        try:
+            with opener.open(request, timeout=30) as reply:
+                return reply.status, reply.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8")
+
+    try:
+        status, page = ask("/", token=None)
+        report(name, status == 200 and "tok-secret" not in page
+               and ask("/api/state", token=None)[0] == 401)
+
+        good = {"mode": "single", "workdir": root, "model": "m/ok",
+                "task": "wait", "run_id": "one", "worktree": "lane"}
+        started = ask("/api/sessions", good)[0]
+        refused = [ask("/api/sessions", dict(good, **change))[0]
+                   for change in ({"worktree": "other"},   # run_id is taken
+                                  {"run_id": "two"},       # worktree in use
+                                  {"run_id": ".."},
+                                  {"run_id": "three", "worktree": "x",
+                                   "fallback_models": ["m/other"]})]
+        with open(os.path.join(cfg.runs_dir, "one", "checkpoint.json"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("{}")
+        refused.append(ask("/api/runs/one/resume", {})[0])
+        report("  taken ids, busy worktrees, other models and a second "
+               "agent on one session are refused",
+               started == 200 and refused == [400, 409, 400, 400, 409],
+               "{} {}".format(started, refused))
+
+        # Stopped by force, as this stand-in never writes its own ending.
+        ask("/api/runs/one/stop", {})
+        ask("/api/jobs/one/stop", {})
+        ask("/api/sessions", dict(good, run_id="bad", task="fail"))
+        server.jobs["bad"]["proc"].wait(timeout=30)
+        runs = {run["run_id"]: run for run in
+                json.loads(ask("/api/state")[1])["runs"]}
+        report("  a stopped session can be resumed, one that never started "
+               "says why",
+               runs["one"]["status"] == "INTERRUPTED"
+               and "checkpoint.json" in runs["one"]["artifacts"]
+               and runs["bad"]["status"] == "FAILED"
+               and "no api key" in runs["bad"]["error"])
+
+        lane = worktree.ensure_worktree(root, "lane")[0]
+        elsewhere = os.path.join(base, "elsewhere-worktrees", "lane")
+        os.makedirs(elsewhere)
+        try:
+            ui_server.git_diff_readonly(elsewhere, cfg)
+            strict = False
+        except ui_server.ValidationError:
+            strict = True
+        report("  the diff of a worktree is shown", strict and
+               ui_server.git_diff_readonly(lane, cfg)["exit_code"] == 0)
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+    finally:
+        ui_server.AGENT_PY = real_agent
+        for job in list(server.jobs.values()):
+            ui_server.stop_process(job["proc"], grace=0.5)
+            job["log_fh"].close()
+        server.shutdown()
+        server.server_close()
 
 
 def scenario_fold_meta_title(base):
@@ -2794,6 +3124,10 @@ def main():
         scenario_ui_validation(base)
         scenario_stop_graceful(base)
         scenario_inbox(base)
+        scenario_review_verdict(base)
+        scenario_one_reply(base)
+        scenario_resume_rules(base)
+        scenario_server_sessions(base)
         scenario_fold_meta_title(base)
         scenario_host_message_validation(base)
         scenario_tool_scope(base)

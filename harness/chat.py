@@ -1,22 +1,23 @@
 """Minimal interactive chat: a vertical slice proving the runtime is not
 coding-specific. No tools, no completion handshake - just conversation."""
-import json
-import os
 import time
 
 from .context import ContextMeter
+from .runs import save_json
 
 
 def run_chat(provider, *, model, system_prompt, input_fn=None, output_fn=None,
              checkpoint_path=None, extra_body=None, temperature=None,
              max_tokens=None, first_message=None, non_interactive=False,
-             event_sink=None, num_ctx=None):
+             event_sink=None, num_ctx=None, resume_state=None):
     """Drive a conversation.
 
     first_message   - optional opening user turn (headless/UI one-shot mode)
     non_interactive - when True, end the session once queued messages are done
                       instead of waiting on stdin
     event_sink      - optional callable receiving structured events
+    checkpoint_path - file, or list of files, the conversation is saved to
+    resume_state    - checkpoint of an earlier chat to go on from
     Returns {"status","turns","usage","messages"}."""
     if input_fn is None:
         input_fn = input
@@ -35,10 +36,16 @@ def run_chat(provider, *, model, system_prompt, input_fn=None, output_fn=None,
     options = {"num_ctx": int(num_ctx)} if num_ctx else {}
     usage = {}
     turns = 0
+    if resume_state:
+        history = list(resume_state["messages"])
+        usage = dict(resume_state.get("usage") or {})
+        turns = int(resume_state.get("turns") or 0)
+    paths = ([checkpoint_path] if isinstance(checkpoint_path, str)
+             else list(checkpoint_path or []))
     queue = [str(first_message)] if first_message else []
 
     def save(status):
-        if not checkpoint_path:
+        if not paths:
             return
         state = {
             "version": 2,
@@ -51,16 +58,11 @@ def run_chat(provider, *, model, system_prompt, input_fn=None, output_fn=None,
             "usage": dict(usage),
             "messages": history,
         }
-        try:
-            directory = os.path.dirname(checkpoint_path)
-            if directory:
-                os.makedirs(directory, exist_ok=True)
-            tmp = checkpoint_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(state, fh, ensure_ascii=False)
-            os.replace(tmp, checkpoint_path)
-        except OSError:
-            pass
+        for path in paths:
+            try:
+                save_json(path, state)
+            except OSError as exc:
+                output_fn("[chat] checkpoint not saved: {}".format(exc))
 
     output_fn("[chat] type 'exit' (or Ctrl+C/Ctrl+Z) to end")
     save("running")

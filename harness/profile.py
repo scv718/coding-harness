@@ -36,8 +36,16 @@ class Profile:
         if self.test_commands:
             parts.append("Verification commands (run these before task_complete):")
             parts.extend("- {}".format(c) for c in self.test_commands)
+        inside = [os.path.normcase(os.path.realpath(folder)) + os.sep
+                  for folder in (base, default_workdir)]
         for rel in self.rules_files[:8]:
-            full = os.path.join(base, rel)
+            full = os.path.realpath(os.path.join(base, rel))
+            # The profile comes with the project, so it does not get to put
+            # files from elsewhere on this machine into the prompt.
+            if not os.path.normcase(full).startswith(tuple(inside)):
+                parts.append("Rule file {}: not read, it is outside the "
+                             "project".format(rel))
+                continue
             try:
                 with open(full, "r", encoding="utf-8-sig") as fh:
                     text = fh.read(4000)

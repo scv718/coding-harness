@@ -273,13 +273,14 @@ class ExplorerLoop(LookingLoop):
                 "look at the code: {}.".format(self._tool_names()))
 
     def pump_inbox(self, messages):
-        super().pump_inbox(messages)
+        queued = super().pump_inbox(messages)
         if self._ending and not self._told:
             self._told = True
             messages.append({"role": "user",
                              "content": WRAP_UP.format(self._ending)})
             self._emit({"type": "explorer_wrap_up", "turn": self.turns_used,
                         "reason": self._ending})
+        return queued
 
     def run(self, task_text, resume_state=None):
         self._question = (str(resume_state.get("task") or task_text)

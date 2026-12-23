@@ -14,14 +14,24 @@ IMPLEMENTATION PLAN produced by the planner (follow it, adapt if it proves wrong
 {plan}
 """
 
-VERDICT_RE = re.compile(r"VERDICT:\s*(LGTM|CHANGES_REQUIRED)", re.IGNORECASE)
+# A verdict stands on a line of its own; list marks, emphasis and a remark set
+# off behind it are fine. One quoted inside a sentence is not a verdict.
+VERDICT_RE = re.compile(
+    r"^[\s>#*_`-]*VERDICT[\s*_`]*[:\uff1a][\s*_`]*(LGTM|CHANGES[_ ]REQUIRED)"
+    r"(?![A-Za-z0-9])[\s*_`!]*(?:[(\[.:;\u2013\u2014-].*)?$",
+    re.IGNORECASE | re.MULTILINE)
 
 
 def _parse_verdict(text):
-    match = VERDICT_RE.search(text or "")
-    if not match:
-        return "CHANGES_REQUIRED", "Reviewer returned no explicit verdict."
-    return match.group(1).upper(), (text or "").strip()
+    """(verdict, the reviewer's text). The last verdict line counts: a
+    reviewer that changes its mind says so further down."""
+    text = (text or "").strip()
+    found = VERDICT_RE.findall(text)
+    if not found:
+        return "CHANGES_REQUIRED", (
+            "Reviewer returned no explicit verdict." +
+            (" Its reply was:\n" + text if text else ""))
+    return found[-1].upper().replace(" ", "_"), text
 
 
 class PhaseReport:

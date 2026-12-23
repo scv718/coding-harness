@@ -69,6 +69,25 @@ def _release_lock(lock_path):
             time.sleep(0.025)
 
 
+def save_json(path, data):
+    """Write a file in one step, so a reader never sees half of it."""
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False)
+    for wait in (0.05, 0.1, 0.2, 0.4, None):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            # Windows refuses while someone else is reading the old file.
+            if wait is None:
+                raise
+            time.sleep(wait)
+
+
 def append_event(index_path, event, timeout=10.0):
     record = dict(event)
     record.setdefault("ts", time.strftime("%Y-%m-%dT%H:%M:%S"))

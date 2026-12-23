@@ -11,10 +11,18 @@ JUNK_PATHSPECS = [
 ]
 
 
+# Commits and merges run the project's hooks, which may run its tests.
+HOOK_TIMEOUT = 600
+
+
 def _git(repo_root, *args, timeout=60):
-    proc = subprocess.run(["git", "-C", repo_root] + list(args),
-                          capture_output=True, text=True, timeout=timeout,
-                          encoding="utf-8", errors="replace")
+    try:
+        proc = subprocess.run(["git", "-C", repo_root] + list(args),
+                              capture_output=True, text=True, timeout=timeout,
+                              encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        return 124, "", "git {} did not finish within {}s".format(
+            args[0], timeout)
     return proc.returncode, (proc.stdout or ""), (proc.stderr or "")
 
 
@@ -81,46 +89,95 @@ def remove_worktree(repo_root, name, base_dir=None, force=False):
         raise RuntimeError(err.strip() or "git worktree remove failed")
 
 
+def _unfinished(repo_root):
+    """The operation someone left half done in this checkout, or None."""
+    for ref, what in (("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD",
+                      "cherry-pick"), ("REVERT_HEAD", "revert")):
+        if _git(repo_root, "rev-parse", "-q", "--verify", ref)[0] == 0:
+            return what
+    for folder in ("rebase-merge", "rebase-apply"):
+        code, out, _ = _git(repo_root, "rev-parse", "--git-path", folder)
+        if code == 0 and os.path.isdir(os.path.join(repo_root, out.strip())):
+            return "rebase"
+    return None
+
+
 def merge_worktree(repo_root, name, message=None, base_dir=None):
     target_branch = branch_name(name)
     here = current_branch(repo_root)
     if here == target_branch:
         raise RuntimeError("refusing to merge {} into itself".format(target_branch))
+    pending = _unfinished(repo_root)
+    if pending:
+        raise RuntimeError(
+            "not merged: {} has an unfinished {}; finish it, then merge {} "
+            "yourself".format(repo_root, pending, target_branch))
     msg = message or "Merge {} (coding-harness)".format(target_branch)
-    code, out, err = _git(repo_root, "merge", "--no-ff", target_branch, "-m", msg)
+    code, out, err = _git(repo_root, "merge", "--no-ff", target_branch,
+                          "-m", msg, timeout=HOOK_TIMEOUT)
     if code != 0:
-        _git(repo_root, "merge", "--abort")
-        raise RuntimeError("merge produced conflicts (aborted); resolve manually:\n{}{}".format(out, err))
+        # git also refuses before it starts (local changes in the way), and
+        # then there is nothing of ours to undo.
+        if _unfinished(repo_root) == "merge":
+            _git(repo_root, "merge", "--abort")
+        raise RuntimeError("not merged; {} is as it was and {} keeps the "
+                           "work:\n{}{}".format(repo_root, target_branch,
+                                                out, err))
     return out
+
+
+def _last_line(*texts):
+    lines = "\n".join(texts).strip().splitlines()
+    return lines[-1] if lines else "unknown"
 
 
 def finalize_success(worktree_root, summary="", do_commit=False,
                      main_repo=None, do_merge=False):
+    """Commit and merge what a successful run left in its worktree.
+
+    Returns (notes, ok); ok is False when something that was asked for did
+    not happen. Nothing is merged after a commit that failed."""
     notes = []
+    branch = branch_name(os.path.basename(worktree_root))
     if do_commit:
         code, _, err = _git(worktree_root, "add", "-A", *JUNK_PATHSPECS)
         if code != 0:
             code, _, err = _git(worktree_root, "add", "-A")
         if code != 0:
-            return notes + ["commit skipped: git add failed: {}".format(err.strip())]
-        one_line = re.sub(r"\s+", " ", summary or "task complete").strip()[:120]
-        msg = "agent: {}\n\nCommitted by coding-harness.".format(one_line)
-        code, out, err = _git(worktree_root, "commit", "-qm", msg)
-        if code != 0:
-            notes.append("commit skipped: nothing to commit? ({})".format(
-                (err or out).strip().splitlines()[-1] if (err or out).strip() else "unknown"))
+            return ["commit failed: git add: {}".format(_last_line(err))], False
+        if _git(worktree_root, "diff", "--cached", "--quiet")[0] == 0:
+            notes.append("nothing to commit")
         else:
+            one_line = re.sub(r"\s+", " ", summary or "task complete").strip()[:120]
+            msg = "agent: {}\n\nCommitted by coding-harness.".format(one_line)
+            code, out, err = _git(worktree_root, "commit", "-qm", msg,
+                                  timeout=HOOK_TIMEOUT)
+            if code != 0:
+                notes.append("commit failed: {} (the changes are still in {})"
+                             .format(_last_line(out, err), worktree_root))
+                if do_merge:
+                    notes.append("not merged: the commit failed")
+                return notes, False
             _, head, _ = _git(worktree_root, "rev-parse", "--short", "HEAD")
-            notes.append("committed {} on {}".format(head.strip(), branch_name(os.path.basename(worktree_root))))
+            notes.append("committed {} on {}".format(head.strip(), branch))
     if do_merge:
         if not main_repo:
-            return notes + ["merge skipped: main repo unknown"]
+            return notes + ["not merged: main repo unknown"], False
+        code, out, _ = _git(worktree_root, "status", "--porcelain", "--",
+                            *JUNK_PATHSPECS)
+        if not do_commit and code == 0 and out.strip():
+            return notes + ["not merged: {} has changes that are not "
+                            "committed".format(worktree_root)], False
+        target = "{} ({})".format(current_branch(main_repo), main_repo)
+        before = _git(main_repo, "rev-parse", "HEAD")
         try:
             merge_worktree(main_repo, os.path.basename(worktree_root))
-            notes.append("merged into {} ({})".format(current_branch(main_repo), main_repo))
         except RuntimeError as exc:
-            notes.append(str(exc))
-    return notes
+            return notes + [str(exc)], False
+        notes.append("{} has nothing new for {}".format(branch, target)
+                     if _git(main_repo, "rev-parse", "HEAD") == before
+                     else "merged into {}".format(target))
+    return notes, True
 
 
 def main(argv=None):
