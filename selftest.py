@@ -1286,6 +1286,959 @@ def scenario_command_timeout(base):
         return False
 
 
+EXPLORE_FILES = {
+    "src/shop/order/OrderStore.java": (
+        "package shop.order;\n"
+        "\n"
+        "import java.util.List;\n"
+        "\n"
+        "/** class Ghost { void never() {} } */\n"
+        "public interface OrderStore {\n"
+        "    Order load(long id);\n"
+        "    void save(Order order);\n"
+        "}\n"),
+    "src/shop/order/MemoryStore.java": (
+        "package shop.order;\n"
+        "\n"
+        "public class MemoryStore extends BaseStore implements OrderStore {\n"
+        "    private static final String NOTE = \"class Fake { void save() {} }\";\n"
+        "    private int count;\n"
+        "\n"
+        "    public MemoryStore(int size) { this.count = size; }\n"
+        "\n"
+        "    @Override\n"
+        "    public Order load(long id) {\n"
+        "        // save(null) in a comment is not a call\n"
+        "        return null;\n"
+        "    }\n"
+        "\n"
+        "    @Override\n"
+        "    public void save(Order order) {\n"
+        "        if (order != null) { count++; }\n"
+        "    }\n"
+        "\n"
+        "    enum Mode { FAST, SAFE }\n"
+        "}\n"),
+    "src/shop/web/Checkout.java": (
+        "package shop.web;\n"
+        "\n"
+        "import shop.order.OrderStore;\n"
+        "\n"
+        "public class Checkout {\n"
+        "    private final OrderStore store;\n"
+        "\n"
+        "    Checkout(OrderStore store) { this.store = store; }\n"
+        "\n"
+        "    void pay(Order order) {\n"
+        "        String text = \"store.save(order)\";\n"
+        "        store.save(order);\n"
+        "    }\n"
+        "}\n"),
+    "src/shop/db/OrderMapper.java": (
+        "package shop.db;\n"
+        "\n"
+        "public interface OrderMapper {\n"
+        "    Order findOrder(long id);\n"
+        "}\n"),
+    "mapper/OrderMapper.xml": (
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<mapper namespace=\"shop.db.OrderMapper\">\n"
+        "  <!-- <select id=\"ghost\"> -->\n"
+        "  <select id=\"findOrder\" resultType=\"Order\">\n"
+        "    select * from orders where id = #{id}\n"
+        "  </select>\n"
+        "</mapper>\n"),
+    "web/basket.ts": (
+        "// function ghost() {}\n"
+        "export interface Cart { total(): number; size: number }\n"
+        "export class Basket implements Cart {\n"
+        "  private items: string[] = [];\n"
+        "  size = 0;\n"
+        "  total(): number { const text = \"function fake() {\"; return this.items.length; }\n"
+        "  add = (item: string) => { this.items.push(item); };\n"
+        "}\n"
+        "export function makeBasket(): Basket { return new Basket(); }\n"
+        "export const double = (n: number) => n * 2;\n"
+        "type Price = { amount: number };\n"
+        "const pattern = /[{}\"]/g;\n"
+        "function afterRegex() { return `${pattern} }`; }\n"),
+    "web/Pick.vue": (
+        "<template><p @click=\"pick(item)\">{{ label }} isn't code</p></template>\n"
+        "<script>\n"
+        "export default {\n"
+        "  methods: {\n"
+        "    pick(item) { return item; },\n"
+        "  },\n"
+        "};\n"
+        "function helper() { return 1; }\n"
+        "</script>\n"),
+    "db/schema.sql": (
+        "-- create table ghost (id int);\n"
+        "CREATE TABLE IF NOT EXISTS shop.orders (id int, note text default 'create table fake (x int)');\n"
+        "create or replace view order_view as select * from shop.orders;\n"),
+    "tools/ledger.py": (
+        "class Ledger:\n"
+        "    rate = 2\n"
+        "\n"
+        "    def post(self, amount):\n"
+        "        def rounded():\n"
+        "            return amount\n"
+        "        return \"def ghost(): pass\"\n"
+        "\n"
+        "\n"
+        "def audit(ledger):\n"
+        "    return ledger.post(1)\n"),
+    "tools/draft.py": (
+        "class Draft:\n"
+        "    def keep(self):\n"
+        "        pass\n"
+        "\n"
+        "def broken(:\n"
+        "    pass\n"),
+}
+
+_explore_counter = [0]
+
+
+def make_explore_tree(base):
+    """A small mixed-language tree for the exploration scenarios."""
+    _explore_counter[0] += 1
+    root = os.path.join(base, "explore-tree-{}".format(_explore_counter[0]))
+    for rel, text in EXPLORE_FILES.items():
+        path = os.path.join(root, rel.replace("/", os.sep))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+    return root
+
+
+def _tree_files(root):
+    found = set()
+    for folder, _dirs, files in os.walk(root):
+        for fname in files:
+            found.add(os.path.relpath(os.path.join(folder, fname), root))
+    return found
+
+
+def explore_ctx(tree, store, tokens=None):
+    from harness import codetools
+    ctx = ToolContext(Sandbox(tree))
+    ctx.extra_tools = {"code_map", "find_definition", "find_references"}
+    ctx.explore = codetools.Settings(index_dir=store, result_tokens=tokens)
+    return ctx
+
+
+def _brief(text):
+    # Tool output on one line, for the detail of a report.
+    return " / ".join(part.strip() for part in text.splitlines()
+                      if part.strip())
+
+
+def scenario_search_coverage(base):
+    name = "search_files: one file as path, and .gitignore with negation"
+    try:
+        from harness import fileset, search
+        root = os.path.join(base, "search-tree")
+
+        def put(rel, text, mode="w"):
+            path = os.path.join(root, rel.replace("/", os.sep))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, mode) as fh:
+                fh.write(text)
+
+        put(".gitignore", "ignored/\n*.log\n!keep.log\n")
+        put("deep/.gitignore", "inner/secret.txt\n")
+        put("a.py", "x = 1\nNEEDLE = 2\ny = 3\n")
+        put("ignored/x.py", "NEEDLE\n")
+        put("keep.log", "NEEDLE\n")
+        put("drop.log", "NEEDLE\n")
+        put("deep/inner/secret.txt", "NEEDLE\n")
+        put("deep/inner/open.txt", "NEEDLE a(b\n")
+        put("big.txt", "NEEDLE\n" + "x" * 1_100_000)
+        put("blob.dat", b"NEEDLE\x00\x01", "wb")
+        put("slow.txt", "a" * 4000 + "!\n")
+        for i in range(30):
+            put("many/m{:02d}.txt".format(i), "common\n" * 10)
+        put("zlast/z.txt", "common\n")
+        ctx = ToolContext(Sandbox(root))
+
+        one = dispatch_tool(ctx, "search_files",
+                            {"pattern": "NEEDLE", "path": "a.py"})
+        found = dispatch_tool(ctx, "search_files", {"pattern": "NEEDLE"})
+        hit_files = sorted(line.split(":")[0] for line in found.splitlines()
+                           if not line.startswith("["))
+        walked = fileset.collect(root, use_git=False)
+        report(name, "a.py:2: NEEDLE = 2" in one
+               and hit_files == ["a.py", "deep/inner/open.txt", "keep.log"]
+               and walked.ignored == 3,
+               "{} | {} | ignored={}".format(one[:30], hit_files,
+                                            walked.ignored))
+        report("  what was not searched is named: too large, binary, ignored",
+               "over 1 MB (big.txt)" in found and "1 binary" in found
+               and "ignored by .gitignore" in found, _brief(found[-200:]))
+
+        common = dispatch_tool(ctx, "search_files", {"pattern": "common"})
+        report("  past the cap every folder still shows, with counts per file",
+               "301 matching lines in 31 files" in common
+               and "zlast/z.txt:1: common" in common
+               and "many/m29.txt:" in common
+               and "[matching lines per file]" in common,
+               _brief(common[:120]))
+
+        ctx.tool_overrides["search_files"] = search.FULL_SPEC
+        counted = dispatch_tool(ctx, "search_files",
+                                {"pattern": "common", "files_only": True})
+        fixed = dispatch_tool(ctx, "search_files",
+                              {"pattern": "a(b", "fixed": True})
+        around = dispatch_tool(ctx, "search_files",
+                               {"pattern": "NEEDLE", "path": "a.py",
+                                "context": 1})
+        report("  files_only, fixed and context options",
+               ":1: common" not in counted and "zlast/z.txt" in counted
+               and "deep/inner/open.txt:1:" in fixed
+               and "a.py-1- x = 1" in around and "a.py-3- y = 3" in around,
+               _brief("{} | {}".format(fixed[:50], around[:60])))
+
+        def listed(glob, **more):
+            return dispatch_tool(ctx, "list_files", dict(more, glob=glob))
+        found = dispatch_tool(ctx, "search_files", {
+            "pattern": "x = 1", "glob": "**/*.py"})
+        report("  `**/` in a wildcard means any folder, and a wildcard that "
+               "fits nothing says what is there",
+               "a.py" in listed("**/*.py").splitlines()
+               and "a.py:1:" in found
+               and listed("**/*.kt", recursive=True).startswith(
+                   "(no matches for '**/*.kt'; there are: "),
+               _brief(listed("**/*.kt", recursive=True)))
+
+        # Time running out: source is searched first, a repository inside
+        # the tree last and only when the tree itself was finished, and the
+        # answer does not claim "no matches".
+        mixed = os.path.join(base, "search_order")
+        for rel in ("data/a.json", "lib/inner/.git/HEAD", "lib/inner/x.py",
+                    "lib/inner/n.md", "src/z.py"):
+            target = os.path.join(mixed, *rel.split("/"))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "w", encoding="utf-8") as fh:
+                fh.write("text\n")
+        real_scan, order = search.scan.scan, []
+
+        def two_files(paths, *_rest):
+            order.extend(os.path.relpath(path, mixed).replace(os.sep, "/")
+                         for path in paths)
+            return [{"done": 1, "stopped": len(order) in stops}]
+        search.scan.scan = two_files
+        said = []
+        try:
+            for stops in ((2,), (4,)):      # in the tree; in the inner one
+                del order[:]
+                text = dispatch_tool(ToolContext(Sandbox(mixed)),
+                                     "search_files", {"pattern": "needle"})
+                said.append((text, list(order)))
+        finally:
+            search.scan.scan = real_scan
+        report("  source files are searched first, repositories inside the "
+               "tree last, and an unfinished search says so",
+               said[0][1] == ["src/z.py", "data/a.json"]
+               and said[0][0].startswith("search not finished")
+               and said[1][1] == ["src/z.py", "data/a.json",
+                                  "lib/inner/x.py", "lib/inner/n.md"]
+               and "searched only in part, 1 of 2 files: the separate "
+                   "repositories lib/inner/" in said[1][0],
+               _brief(str(said)))
+
+        with open(os.path.join(mixed, "lib", "inner", "x.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("needle\n" * 500)
+        with open(os.path.join(mixed, "src", "z.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("one needle\n")
+        crowded = dispatch_tool(ToolContext(Sandbox(mixed)), "search_files",
+                                {"pattern": "needle"})
+        report("  a repository inside the tree does not crowd out the "
+               "tree's own matches",
+               crowded.splitlines()[1] == "src/z.py:1: one needle"
+               and "lib/inner/: 500 in 1 files (separate repository" in crowded,
+               _brief(crowded[:120]))
+
+        budget, search.SEARCH_SECONDS = search.SEARCH_SECONDS, 2.0
+        started = time.time()
+        try:
+            slow = dispatch_tool(ctx, "search_files", {"pattern": "(a+)+$"})
+        finally:
+            search.SEARCH_SECONDS = budget
+        elapsed = time.time() - started
+        report("  a runaway pattern is stopped and reported",
+               "stopped: time budget" in slow and elapsed < 15,
+               "{:.1f}s {}".format(elapsed, slow[-120:]))
+
+        outside = os.path.join(base, "search-outside")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "o.txt"), "w") as fh:
+            fh.write("NEEDLE\n")
+        link = os.path.join(root, "link")
+        try:
+            os.symlink(outside, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            # No right to make symlinks here; a Windows junction needs none.
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", link, outside],
+                               capture_output=True)
+        linked = os.path.isfile(os.path.join(link, "o.txt"))
+        through = dispatch_tool(ctx, "search_files", {"pattern": "NEEDLE"})
+        report("  a link out of the working directory is not followed"
+               + ("" if linked else " (links unavailable: not exercised)"),
+               "o.txt:1" not in through)
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_code_outline(base):
+    name = "code map: Java types, members and enum constants"
+    try:
+        import re
+        from harness import codemap
+
+        def outline(rel, text=None):
+            src = codemap.outline(rel, EXPLORE_FILES[rel] if text is None
+                                  else text)
+            return src, {(s[0], (s[2] + "." if s[2] else "") + s[1], s[3])
+                         for s in src.symbols}
+
+        def names(found):
+            return {entry[1].rpartition(".")[2] for entry in found}
+
+        _src, face = outline("src/shop/order/OrderStore.java")
+        _src, impl = outline("src/shop/order/MemoryStore.java")
+        report(name, {("interface", "OrderStore", 6),
+                      ("method", "OrderStore.load", 7),
+                      ("method", "OrderStore.save", 8)} <= face
+               and {("class", "MemoryStore", 3),
+                    ("constant", "MemoryStore.NOTE", 4),
+                    ("field", "MemoryStore.count", 5),
+                    ("constructor", "MemoryStore.MemoryStore", 7),
+                    ("method", "MemoryStore.load", 10),
+                    ("method", "MemoryStore.save", 16),
+                    ("enum", "MemoryStore.Mode", 20),
+                    ("constant", "MemoryStore.Mode.SAFE", 20)} <= impl
+               and not {"Ghost", "never", "Fake"} & names(face | impl),
+               "{}".format(sorted(impl)[:4]))
+
+        _src, line = outline("Line.java", (
+            "record Line<T>(@Size(max = 3) Map<String, T> tags,\n"
+            "               int... sizes) implements Row<T> {\n"
+            "    Line { check(tags); }\n"
+            "    int total() { return 0; }\n"
+            "}\n"))
+        report("  a Java record: its components and compact constructor",
+               line == {("record", "Line", 1), ("field", "Line.tags", 1),
+                        ("field", "Line.sizes", 2),
+                        ("constructor", "Line.Line", 3),
+                        ("method", "Line.total", 4)}, "{}".format(sorted(line)))
+
+        _src, ts = outline("web/basket.ts")
+        _src, vue = outline("web/Pick.vue")
+        report("  TypeScript and a Vue script block, past comments, strings "
+               "and a regex literal",
+               {("interface", "Cart", 2), ("method", "Cart.total", 2),
+                ("class", "Basket", 3), ("method", "Basket.total", 6),
+                ("method", "Basket.add", 7), ("function", "makeBasket", 9),
+                ("function", "double", 10), ("type", "Price", 11),
+                ("function", "afterRegex", 13)} <= ts
+               and not {"ghost", "fake"} & names(ts)
+               and {("method", "default.methods.pick", 5),
+                    ("function", "helper", 8)} <= vue,
+               "{} | {}".format(sorted(names(ts)), sorted(vue)))
+
+        _src, sql = outline("db/schema.sql")
+        _src, xml = outline("mapper/OrderMapper.xml")
+        _src, other = outline("pom.xml", "<project><name>x</name></project>")
+        report("  SQL objects and MyBatis mapper statements",
+               sql == {("table", "shop.orders", 2), ("view", "order_view", 3)}
+               and xml == {("mapper", "shop.db.OrderMapper", 2),
+                           ("select", "shop.db.OrderMapper.findOrder", 4)}
+               and not other, "{} | {}".format(sorted(sql), sorted(xml)))
+
+        _src, py = outline("tools/ledger.py")
+        broken, draft = outline("tools/draft.py")
+        report("  Python through ast, and by def/class lines when it does "
+               "not parse",
+               py == {("class", "Ledger", 1), ("attribute", "Ledger.rate", 2),
+                      ("method", "Ledger.post", 4),
+                      ("function", "Ledger.post.rounded", 5),
+                      ("function", "audit", 10)}
+               and {("class", "Draft", 1), ("method", "Draft.keep", 2),
+                    ("function", "broken", 5)} <= draft
+               and "not parsed" in broken.note, "{}".format(sorted(draft)))
+
+        @codemap.language("toy", ".toy", syntax="c")
+        def _toy(src):
+            for match in re.finditer(r"\bproc\s+(\w+)", src.code):
+                src.add("function", match.group(1), match.start(1))
+        try:
+            _src, toy = outline("x/a.toy", "// proc hidden\nproc shown {}\n")
+        finally:
+            del codemap.LANGUAGES[".toy"]
+        report("  a new language is one registered function",
+               toy == {("function", "shown", 2)}, "{}".format(toy))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_code_index(base):
+    name = "code index: kept outside the tree, unchanged files not read again"
+    try:
+        from harness import codeindex
+        tree = make_explore_tree(base)
+        store = os.path.join(base, "index-store")
+        before = _tree_files(tree)
+        index = codeindex.Index(tree, store)
+        built = index.refresh()
+        again = index.refresh()
+        report(name, built.outlined == len(EXPLORE_FILES) and again.read == 0
+               and os.path.dirname(index.path) == store
+               and _tree_files(tree) == before,
+               "outlined={} reread={}".format(built.outlined, again.read))
+
+        ledger = os.path.join(tree, "tools", "ledger.py")
+        with open(ledger, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n\ndef settle():\n    return 0\n")
+        stamp = time.time() + 5
+        os.utime(os.path.join(tree, "db", "schema.sql"), (stamp, stamp))
+        os.remove(os.path.join(tree, "tools", "draft.py"))
+        changed = index.refresh()
+        report("  only the changed file is outlined again; a deleted one "
+               "leaves the index",
+               changed.read == 2 and changed.outlined == 1
+               and changed.removed == 1
+               and [s.line for s in index.named("settle")] == [14]
+               and not index.named("Draft"),
+               "read={} outlined={} removed={}".format(
+                   changed.read, changed.outlined, changed.removed))
+
+        total = index.totals()
+        path = index.path
+        index.close()
+        with open(path, "wb") as fh:
+            fh.write(b"this is not a database" * 50)
+        rebuilt = codeindex.Index(tree, store)
+        rebuilt.refresh()
+        after_damage = rebuilt.totals()
+        rebuilt.db.execute("PRAGMA user_version = 999")
+        rebuilt.close()
+        outdated = codeindex.Index(tree, store)
+        emptied = outdated.totals()
+        outdated.refresh()
+        report("  a damaged or outdated index file is rebuilt",
+               after_damage == total and "rebuilt" in rebuilt.note
+               and emptied == (0, 0) and outdated.totals() == total,
+               "{} {} {} {}".format(total, after_damage, emptied,
+                                    outdated.totals()))
+
+        wait, codeindex.BUSY_SECONDS = codeindex.BUSY_SECONDS, 0.2
+        try:
+            second = codeindex.Index(tree, store)
+        finally:
+            codeindex.BUSY_SECONDS = wait
+        with open(ledger, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write("\n\ndef refund():\n    return 0\n")
+        outdated.db.execute("BEGIN IMMEDIATE")      # another run is writing
+        try:
+            held = second.refresh()
+            usable = [s.line for s in second.named("settle")] == [14]
+        finally:
+            outdated.db.execute("COMMIT")
+        freed = second.refresh()
+        report("  an index another run is writing is used as it stands",
+               held.busy and usable and not freed.busy
+               and len(second.named("refund")) == 1,
+               "busy={} then={}".format(held.busy, freed.busy))
+        second.close()
+        outdated.close()
+
+        inside = codeindex.Index(tree, os.path.join(tree, ".index"))
+        inside.refresh()
+        report("  an index folder inside the tree is refused: memory only",
+               inside.path is None and "in memory" in inside.note
+               and len(inside.named("Ledger")) == 1
+               and not os.path.exists(os.path.join(tree, ".index")))
+        inside.close()
+
+        # The libraries named in the overview: what several files import,
+        # without the standard library and the tree's own packages.
+        from harness import codetools
+        libs = os.path.join(base, "libs")
+        for rel, text in {
+            "a/A.java": "package com.own.a;\nimport java.util.List;\n"
+                        "import com.own.b.B;\nimport jakarta.ws.rs.GET;\n"
+                        "import io.quarkus.runtime.Startup;\nclass A {}\n",
+            "a/B.java": "package com.own.b;\nimport jakarta.ws.rs.POST;\n"
+                        "import io.quarkus.arc.Arc;\n"
+                        "import once.only.Thing;\nclass B {}\n",
+            "w/a.ts": "import x from '@kit/core/deep';\nimport './b';\n"
+                      "export function a() {}\n",
+            "w/b.ts": "const y = require(\"@kit/core\");\n"
+                      "export function b() {}\n",
+            "p/one.py": "import os\nimport flask\nimport two\n"
+                        "def one(): pass\n",
+            "p/two.py": "from flask import g\nfrom one import one\n"
+                        "def two(): pass\n"}.items():
+            os.makedirs(os.path.dirname(os.path.join(libs, rel)),
+                        exist_ok=True)
+            with open(os.path.join(libs, rel), "w", encoding="utf-8") as fh:
+                fh.write(text)
+        ctx = ToolContext(Sandbox(libs))
+        ctx.explore = codetools.Settings(
+            index_dir=os.path.join(base, "index-libs"))
+        told = next(line for line in codetools.overview(ctx).splitlines()
+                    if line.startswith("libraries"))
+        for opened in ctx.explore.indexes.values():
+            opened.close()
+        report("  the overview names the libraries most files import",
+               told == "libraries imported most: @kit/core, flask, "
+                       "io.quarkus, jakarta.ws.rs", told)
+
+        # A repository inside the tree waits when there is no time for it,
+        # and is read at once when a question points into it.
+        os.makedirs(os.path.join(tree, "lib", "other", ".git"))
+        with open(os.path.join(tree, "lib", "other", "far.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("class Faraway:\n    pass\n")
+        spent, codeindex.NESTED_SECONDS = codeindex.NESTED_SECONDS, -1.0
+        try:
+            both = codeindex.Index(tree, os.path.join(base, "index-nested"))
+            first = both.refresh()
+            own = len(both.named("Ledger")), len(both.named("Faraway"))
+            then = both.refresh(prefix="lib/other")
+        finally:
+            codeindex.NESTED_SECONDS = spent
+        report("  a repository inside the tree is read after the tree's own "
+               "files",
+               own == (1, 0) and first.waiting == ["lib/other/"]
+               and first.nested == {"lib/other/": 1} and first.pending == 1
+               and not then.waiting and len(both.named("Faraway")) == 1,
+               "own={} waiting={}".format(own, first.waiting))
+        both.close()
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_code_tools(base):
+    name = "find_definition: every candidate, and a qualified name narrows"
+    try:
+        tree = make_explore_tree(base)
+        store = os.path.join(base, "index-store-tools")
+        ctx = explore_ctx(tree, store)
+        every = dispatch_tool(ctx, "find_definition", {"name": "save"})
+        one = dispatch_tool(ctx, "find_definition",
+                            {"name": "MemoryStore.save"})
+        report(name, "src/shop/order/OrderStore.java:8: method" in every
+               and "src/shop/order/MemoryStore.java:16: method" in every
+               and "public void save(Order order) {" in every
+               and "MemoryStore.java:16" in one
+               and "OrderStore.java:8: method" not in one, _brief(every[:160]))
+
+        mapped = dispatch_tool(ctx, "find_definition", {"name": "findOrder"})
+        face = dispatch_tool(ctx, "find_definition", {"name": "OrderStore"})
+        report("  Java: interface method to implementation, mapper method "
+               "to MyBatis statement, by name",
+               "implemented by: src/shop/order/MemoryStore.java:16" in every
+               and "declared in interface: src/shop/order/OrderStore.java:8"
+               in every
+               and "implemented by: src/shop/order/MemoryStore.java:3" in face
+               and "MyBatis statement: mapper/OrderMapper.xml:4" in mapped
+               and "mapper method: src/shop/db/OrderMapper.java:4" in mapped,
+               _brief(mapped[-200:]))
+
+        uses = dispatch_tool(ctx, "find_references", {"name": "save"})
+        report("  find_references: code only, grouped by function, labelled "
+               "as name matches",
+               "    12: store.save(order);" in uses
+               and "in Checkout.pay (method, line 10)" in uses
+               and "\n    11:" not in uses and "in a comment" not in uses
+               and "not type-resolved" in uses, _brief(uses[:300]))
+
+        whole = dispatch_tool(ctx, "code_map", {})
+        one_file = dispatch_tool(ctx, "code_map",
+                                 {"path": "src/shop/order/MemoryStore.java"})
+        small = dispatch_tool(explore_ctx(tree, store, tokens=150),
+                              "code_map", {})
+        asked = dispatch_tool(ctx, "code_map", {"query": "basket"})
+        report("  code_map: a folder, a file, a query, and less depth when "
+               "the room is small",
+               "MemoryStore.java" in whole and "16-18 method save" in whole
+               and "\n  16-18 method save" in one_file
+               and "3-21 class MemoryStore (BaseStore, OrderStore)" in one_file
+               and "depth 1" in small and "MemoryStore" not in small
+               and "web/basket.ts" in asked and "MemoryStore" not in asked,
+               _brief(small[:200]))
+
+        library = make_explore_tree(base)
+        kept = _tree_files(library)
+        ctx.sandbox.register_repo("lib", library, "ro")
+        attached = dispatch_tool(ctx, "find_definition",
+                                 {"name": "Ledger", "repo": "lib"})
+        escaped = dispatch_tool(ctx, "code_map", {"path": "../"})
+        plain = ToolContext(Sandbox(tree))
+        report("  same sandbox as the file tools; nothing is written into "
+               "a tree; off unless switched on",
+               "tools/ledger.py:1: class Ledger" in attached
+               and _tree_files(library) == kept
+               and escaped.startswith("ERROR")
+               and "unknown tool" in dispatch_tool(plain, "code_map", {})
+               and "code_map" not in {s["name"] for s in get_tool_specs()},
+               escaped[:80])
+        for index in ctx.explore.indexes.values():
+            index.close()
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_explorer_agent(base):
+    name = "explorer agent: read-only tools, cited locations checked"
+    try:
+        from harness import explorer
+        tree = make_explore_tree(base)
+        store = os.path.join(base, "index-store-agent")
+        spec = get_spec("explorer")
+
+        def run(replies, task, turns):
+            ctx = ToolContext(Sandbox(tree))
+            loop_class = explorer.setup(ctx, spec, index_dir=store)
+            with FakeOllama(replies) as fake:
+                loop = loop_class(fake.provider(), "m", ctx,
+                                  system_prompt=spec.system_prompt,
+                                  allowed_tools=list(spec.allowed_tools),
+                                  completion_policy=spec.completion,
+                                  max_turns=turns, total_timeout=60,
+                                  quiet=True)
+                result = loop.run(task)
+            for index in ctx.explore.indexes.values():
+                index.close()
+            return fake, result
+
+        answer = ("save is declared in src/shop/order/OrderStore.java:8 and "
+                  "written out in `MemoryStore.java:16`. It is also in "
+                  "src/shop/order/OrderStore.java:80 and in gone/Nope.java:3.")
+        fake, result = run([
+            ollama_reply(calls=[("find_definition", {"name": "save"})]),
+        ] + [ollama_reply(answer)] * (explorer.MAX_RETURNS + 1),
+            "where is save?", 8)
+        offered = {t["function"]["name"] for t in fake.requests[0]["tools"]}
+        tool_result = fake.requests[1]["messages"][-1]["content"]
+        text = result.final_text
+        report(name, result.success
+               and offered == {"read_file", "list_files", "search_files",
+                               "code_map", "find_definition",
+                               "find_references"}
+               and "MemoryStore.java:16: method" in tool_result,
+               "{}".format(sorted(offered)))
+        report("  a location that does not exist is marked, the others "
+               "are not",
+               "OrderStore.java:80 [NOT FOUND: the file has 9 lines]" in text
+               and "gone/Nope.java:3 [NOT FOUND: no such file]" in text
+               and "OrderStore.java:8 and" in text
+               and "`MemoryStore.java:16`. It" in text
+               and "2 of 4 cited locations do not exist" in text,
+               _brief(text[-160:]))
+
+        # What a small model does: answers from memory, cites a place that
+        # does not exist, and gets it right once told.
+        fake, result = run([
+            ollama_reply("It is in com/example/Ledger.java:10."),
+            ollama_reply(calls=[("find_definition", {"name": "Ledger"})]),
+            ollama_reply("It is in tools/ledger.py:900."),
+            ollama_reply("It is in tools/ledger.py:1."),
+        ], "where is Ledger?", 8)
+        told = [r["messages"][-1]["content"] for r in fake.requests]
+        report("  an answer given without looking, or citing a place that "
+               "does not exist, is sent back",
+               result.success and "source files: " in told[0]
+               and "have not looked at the code" in told[1]
+               and "do not exist: tools/ledger.py:900" in told[3]
+               and result.final_text.startswith("It is in tools/ledger.py:1."),
+               "{} | {}".format(result.status, _brief(result.final_text)))
+        fake, result = run(
+            [ollama_reply("It is in com/example/Ledger.java:10.")]
+            * (explorer.MAX_RETURNS + 1), "where is Ledger?", 8)
+        report("  one that never looks at the code does not count as an "
+               "answer", result.status == "ungrounded" and not result.success
+               and result.final_text.startswith("(not an answer"),
+               "{} | {}".format(result.status, _brief(result.final_text)))
+
+        # Stopping early: one search for a question about every case, then a
+        # part of the question left open. Each is asked about once.
+        fake, result = run([
+            ollama_reply(calls=[("search_files", {"pattern": "save"})]),
+            ollama_reply("It is in MemoryStore.java:16."),
+            ollama_reply(calls=[("find_references", {"name": "save"})]),
+            ollama_reply("It is in MemoryStore.java:16.\n"
+                         "**UNCONFIRMED:** what calls it"),
+            ollama_reply(calls=[("find_references", {"name": "pay"})]),
+            ollama_reply("It is in MemoryStore.java:16.\nUNCONFIRMED: none"),
+        ], "find every place that saves an order", 12)
+        told = [r["messages"][-1]["content"] for r in fake.requests]
+        report("  an answer that stops early is sent back once: searched one "
+               "way only, or part of the question left open",
+               result.success and result.turns_used == 6
+               and "you have searched for `save`." in told[2]
+               and "left part of the question open" in told[4],
+               "{} | {}".format(result.turns_used, _brief(told[2])))
+
+        # Sent back for more it goes round in circles: the answer it had
+        # already given is kept.
+        fake, result = run([
+            ollama_reply(calls=[("search_files", {"pattern": "save"})]),
+            ollama_reply("It is in MemoryStore.java:16.\n"
+                         "UNCONFIRMED: what calls it"),
+        ] + [ollama_reply(calls=[("search_files", {
+            "pattern": ".*", "glob": "**/*Caller*"})])] * 14,
+            "where is an order saved?", 16)
+        told = fake.requests[-1]["messages"]
+        report("  asking for more does not cost the answer already given",
+               result.success and "tool_loop_stalled" in result.final_text
+               and result.final_text.startswith("It is in MemoryStore.java:16")
+               and any("nothing searched: no file here has a path matching"
+                       in str(m.get("content")) for m in told),
+               "{} | {}".format(result.status, _brief(result.final_text)))
+
+        # Told to look again it only says that it did.
+        fake, result = run([
+            ollama_reply(calls=[("search_files", {"pattern": "Invoice"})]),
+            ollama_reply("There is none.\nUNCONFIRMED: other names"),
+            ollama_reply("There is none. I also searched for Bill."),
+            ollama_reply(calls=[("search_files", {"pattern": "Bill"})]),
+            ollama_reply("There is none: no match for Invoice or Bill "
+                         "(tools/ledger.py:1 is the nearest)."),
+        ], "where are invoices kept?", 12)
+        told = [r["messages"][-1]["content"] for r in fake.requests]
+        report("  a search it describes without having run it is not "
+               "accepted", result.success and result.turns_used == 5
+               and "gives no location" in told[2]
+               and "called no tool since" in told[3],
+               "{} | {}".format(result.turns_used, _brief(told[3])))
+
+        fake, result = run([
+            ollama_reply(calls=[("code_map", {})]),
+            ollama_reply("It is in tools/ledger.py:1."),
+        ], "where is Ledger?", 2)
+        last = fake.requests[-1]
+        report("  the last turn is kept for the answer: no tools, told to "
+               "reply",
+               result.success and result.tool_events == 1
+               and "ledger.py" in json.dumps(last["messages"])
+               and not last.get("tools")
+               and "out of turns" in last["messages"][-1]["content"]
+               and "all 1 cited locations exist" in result.final_text,
+               "{}".format(last["messages"][-1]["content"][:60]))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_explore_look_first(base):
+    name = "--explore: a plan made without a look at the code is sent back"
+    try:
+        from harness import explorer
+        from harness.agents import spec_with_options
+        tree = make_explore_tree(base)
+
+        def plan(run_name, mode, replies):
+            spec = spec_with_options(get_spec("planner"), explore=mode)
+            ctx = ToolContext(Sandbox(tree))
+            with FakeOllama(replies) as fake:
+                loop_class = explorer.setup(
+                    ctx, spec, provider=fake.provider(), model="m",
+                    loop_options={"quiet": True},
+                    run_dir=os.path.join(base, run_name),
+                    index_dir=os.path.join(base, "index-" + run_name))
+                result = loop_class(
+                    fake.provider(), "m", ctx,
+                    system_prompt=spec.system_prompt,
+                    allowed_tools=list(spec.allowed_tools),
+                    completion_policy=spec.completion, max_turns=8,
+                    total_timeout=60, quiet=True).run("plan a new store")
+            for index in ctx.explore.indexes.values():
+                index.close()
+            return [r["messages"][-1]["content"]
+                    for r in fake.requests], result
+
+        made_up = ollama_reply("FILES TO CHANGE: src/utils/store.py")
+        told, result = plan("tools", "tools", [
+            made_up, ollama_reply(calls=[("code_map", {})]),
+            ollama_reply("FILES TO CHANGE: src/shop/order/MemoryStore.java"),
+        ])
+        report(name, result.success and result.turns_used == 3
+               and "source files: " in told[0]
+               and "have not looked at the code" in told[1]
+               and result.final_text.endswith("MemoryStore.java"),
+               "{} | {}".format(result.status, _brief(told[1])))
+        told, result = plan("delegate", "delegate",
+                            [made_up] * (explorer.MAX_RETURNS + 1))
+        report("  one that is never based on a look does not count",
+               result.status == "ungrounded" and not result.success
+               and "ask_explorer" in told[1],
+               "{} | {}".format(result.status, _brief(result.final_text)))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
+def scenario_explorer_delegation(base):
+    name = "ask_explorer: a conversation of its own, only the answer returns"
+    try:
+        import _thread
+        from harness import explorer
+        from harness.agents import spec_with_options
+        tree = make_explore_tree(base)
+        store = os.path.join(base, "index-store-delegate")
+        spec = spec_with_options(get_spec("planner"), explore="delegate")
+
+        def host(run_name, replies, **limits):
+            """A planner that may delegate, on a scripted server."""
+            run_dir = os.path.join(base, run_name)
+            os.makedirs(run_dir)
+            ctx = ToolContext(Sandbox(tree))
+            fake = FakeOllama(replies)
+            fake.__enter__()
+            # A client that is stopped hangs up in the middle of a reply;
+            # the server's complaint about that is not a test result.
+            fake.server.handle_error = lambda request, address: None
+            loop_class = explorer.setup(
+                ctx, spec, provider=fake.provider(), model="m",
+                loop_options={"quiet": True}, run_dir=run_dir,
+                index_dir=store)
+            loop = loop_class(fake.provider(), "m", ctx,
+                              system_prompt=spec.system_prompt,
+                              allowed_tools=list(spec.allowed_tools),
+                              completion_policy=spec.completion,
+                              max_turns=6, quiet=True,
+                              checkpoint_path=os.path.join(
+                                  run_dir, "checkpoint.json"), **limits)
+            return fake, ctx, loop, run_dir
+
+        def done(fake, ctx):
+            fake.__exit__()
+            for index in ctx.explore.indexes.values():
+                index.close()
+
+        def sub_final(run_dir):
+            with open(os.path.join(run_dir, "explorer-01", "final.json"),
+                      encoding="utf-8") as fh:
+                return json.load(fh)
+
+        ask = ollama_reply(calls=[("ask_explorer",
+                                   {"question": "where is save written?"})])
+        fake, ctx, loop, run_dir = host("delegate-run", [
+            ask,
+            ollama_reply(calls=[("read_file",
+                                 {"path": "src/shop/order/MemoryStore.java"})],
+                         prompt=500, output=30),
+            ollama_reply("It is in src/shop/order/MemoryStore.java:16.",
+                         prompt=900, output=40),
+            ollama_reply("Plan: change MemoryStore.save."),
+        ])
+        try:
+            result = loop.run("plan a change to save")
+        finally:
+            done(fake, ctx)
+        returned = [m for m in loop.messages if m.get("role") == "tool"]
+        sub_tools = {t["function"]["name"] for t in fake.requests[1]["tools"]}
+        own_tools = {t["function"]["name"] for t in fake.requests[0]["tools"]}
+        report(name, result.success and len(returned) == 1
+               and returned[0]["content"].startswith(
+                   "It is in src/shop/order/MemoryStore.java:16.")
+               and "all 1 cited locations exist" in returned[0]["content"]
+               and "private int count" not in json.dumps(loop.messages)
+               and "private int count" in json.dumps(
+                   fake.requests[2]["messages"]),
+               _brief(returned[0]["content"][:80]) if returned
+               else "no tool result")
+        report("  one level only, and read-only: the explorer cannot "
+               "delegate or write",
+               "ask_explorer" in own_tools and "ask_explorer" not in sub_tools
+               and not {"write_file", "edit_file", "run_command"} & sub_tools,
+               "{}".format(sorted(sub_tools)))
+        folder = os.path.join(run_dir, "explorer-01")
+        final = sub_final(run_dir)
+        report("  its usage is in the run totals; transcript and events are "
+               "under the run folder",
+               result.usage.get("prompt_tokens") == 120 + 500 + 900 + 120
+               and final["status"] == "completed" and final["turns"] == 2
+               and final["usage"]["prompt_tokens"] == 1400
+               and os.path.isfile(os.path.join(folder, "transcript.json"))
+               and os.path.isfile(os.path.join(folder, "events.jsonl")),
+               "usage={}".format(result.usage))
+
+        margins = (explorer.RETURN_MARGIN, explorer.MIN_SECONDS)
+        explorer.RETURN_MARGIN, explorer.MIN_SECONDS = 0, 0.5
+
+        def slow(request):
+            time.sleep(3.5)
+            return ollama_reply(calls=[("code_map", {})])
+        fake, ctx, loop, run_dir = host("timeout-run", [
+            ask, slow, ollama_reply("never read"),
+        ], total_timeout=3)
+        started = time.time()
+        try:
+            result = loop.run("plan a change to save")
+        finally:
+            done(fake, ctx)
+            explorer.RETURN_MARGIN, explorer.MIN_SECONDS = margins
+        returned = [m for m in loop.messages if m.get("role") == "tool"]
+        report("  the asker's time limit also ends the explorer",
+               sub_final(run_dir)["status"] == "timeout"
+               and returned[0]["content"].startswith(
+                   "ERROR: the explorer stopped without an answer (timeout)")
+               and result.status == "timeout" and time.time() - started < 20,
+               "{} after {:.1f}s".format(result.status,
+                                         time.time() - started))
+
+        def stopping(request):
+            _thread.interrupt_main()    # the stop signal, mid-exploration
+            time.sleep(0.3)
+            return ollama_reply("too late")
+        fake, ctx, loop, run_dir = host("stopped-run", [
+            ask,
+            ollama_reply(calls=[("code_map", {})], prompt=700, output=10),
+            stopping,
+        ])
+        stopped = False
+        try:
+            loop.run("plan a change to save")
+        except KeyboardInterrupt:
+            stopped = True
+        finally:
+            done(fake, ctx)
+        with open(os.path.join(run_dir, "checkpoint.json"),
+                  encoding="utf-8") as fh:
+            saved = json.load(fh)
+        final = sub_final(run_dir)
+        report("  a stop while it explores ends both; what it did is kept",
+               stopped and saved["status"] == "interrupted"
+               and final["status"] == "interrupted"
+               and loop.usage.get("prompt_tokens", 0) >= 120 + 700
+               and os.path.isfile(os.path.join(run_dir, "explorer-01",
+                                               "transcript.json"))
+               and not ctx.explorer.busy,
+               "stopped={} parent={} explorer={}".format(
+                   stopped, saved["status"], final["status"]))
+        return True
+    except Exception as exc:
+        report(name, False, "exception: {!r}".format(exc))
+        return False
+
+
 def ollama_reply(content="", calls=(), prompt=120, output=20, reason="stop"):
     message = {"role": "assistant", "content": content}
     if calls:
@@ -1752,6 +2705,13 @@ def main():
         scenario_resume_dangling_call(base)
         scenario_custom_provider(base)
         scenario_command_timeout(base)
+        scenario_search_coverage(base)
+        scenario_code_outline(base)
+        scenario_code_index(base)
+        scenario_code_tools(base)
+        scenario_explorer_agent(base)
+        scenario_explore_look_first(base)
+        scenario_explorer_delegation(base)
         scenario_ollama_provider(base)
         scenario_num_ctx_compaction(base)
         scenario_text_tool_calls(base)

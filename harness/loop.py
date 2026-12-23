@@ -491,6 +491,18 @@ class AgentLoop:
         except OSError as exc:
             self.log("  [checkpoint] write failed: {}".format(exc))
 
+    def _turn_begins(self):
+        """Called before each request, ahead of choosing its tools."""
+
+    # Hooks for a loop whose agent finishes with a plain reply.
+    def _answer_gate(self, content):
+        """Why the reply is not accepted as the answer yet, or None."""
+        return None
+
+    def _empty_hint(self):
+        return ("Your last message was empty. Reply with your final answer "
+                "as plain text.")
+
     def run(self, task_text, resume_state=None):
         self.started = time.time()
         deadline = self.started + self.total_timeout if self.total_timeout else None
@@ -548,6 +560,7 @@ class AgentLoop:
                 status = "max_turns"
                 final_text = "(stopped: max turns ({}) reached)".format(self.max_turns)
                 break
+            self._turn_begins()
             specs = self._specs(self._allowed_now())
             if self.meter is not None:
                 self.meter.set_tools(specs)
@@ -596,6 +609,12 @@ class AgentLoop:
             content = (result.content or "").strip()
             if not result.tool_calls:
                 if content and self.text_completes:
+                    objection = self._answer_gate(content)
+                    if objection:
+                        messages.append({"role": "user", "content": objection})
+                        self.log("  (answer sent back: {})".format(
+                            objection[:80]))
+                        continue
                     status = "completed"
                     final_text = content
                     break
@@ -605,8 +624,7 @@ class AgentLoop:
                 if self._nudges < 4:
                     self._nudges += 1
                     if self.text_completes:
-                        hint = ("Your last message was empty. Reply with your "
-                                "final answer as plain text.")
+                        hint = self._empty_hint()
                     elif not content:
                         hint = ("Your last message was empty. Either continue using the "
                                 "tools to actually modify files, or call the task_complete "

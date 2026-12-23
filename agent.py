@@ -158,6 +158,23 @@ def build_parser():
                         help="explicit .project-agent.toml path")
     parser.add_argument("--no-test-gate", action="store_true",
                         help="do not enforce profile test_commands on task_complete")
+    parser.add_argument("--explore", choices=["tools", "delegate", "both"],
+                        default=None,
+                        help="[--mode single] give the agent the code "
+                             "exploration tools (tools: code_map, "
+                             "find_definition, find_references), let it hand "
+                             "questions to a read-only explorer (delegate: "
+                             "ask_explorer), or both")
+    parser.add_argument("--index-dir", default=None,
+                        help="where the code index is kept (default: the "
+                             "user cache folder, or HARNESS_INDEX_DIR); an "
+                             "explored tree is never written to")
+    parser.add_argument("--explorer-turns", type=int, default=None,
+                        help="[--explore delegate] turn limit of an "
+                             "explorer (default 12)")
+    parser.add_argument("--explorer-tokens", type=int, default=None,
+                        help="[--explore delegate] token limit of an "
+                             "explorer (default 120000)")
     parser.add_argument("--runs-dir", default=os.path.join(SCRIPT_DIR, "runs"))
     parser.add_argument("--run-id", default=None,
                         help="explicit run id (dir name under --runs-dir); "
@@ -191,7 +208,8 @@ def load_run_options(args, parser):
         ("--keep-draft", args.keep_draft)) if on]
     asked = for_writer + [flag for flag, on in (
         ("--short-summary", args.short_summary),
-        ("--guide", args.guide)) if on]
+        ("--guide", args.guide),
+        ("--explore", args.explore)) if on]
     if not asked:
         return {}
     if args.mode != "single":
@@ -209,7 +227,16 @@ def load_run_options(args, parser):
                 "review".format(", ".join(for_writer), spec.name))
     options = {"short_summary": args.short_summary,
                "patch_review": args.patch_review,
-               "guide": None, "checks": ()}
+               "guide": None, "checks": (),
+               "explore": args.explore}
+    if args.explore:
+        try:
+            spec_with_options(get_spec(args.agent), explore=args.explore)
+        except KeyError:
+            pass            # an unknown agent is reported further down
+        except ValueError as exc:
+            parser.error("cannot use --explore {}: {}".format(
+                args.explore, exc))
     if args.guide:
         try:
             options["guide"] = load_guide(args.guide)
@@ -240,6 +267,8 @@ def option_labels(args, options):
         labels.append("patch-review")
     if options.get("checks"):
         labels.append("review-checks")
+    if options.get("explore"):
+        labels.append("explore={}".format(options["explore"]))
     if args.keep_draft:
         labels.append("keep-draft")
     return labels
@@ -574,6 +603,17 @@ def main(argv=None):
                             "workdir": sandbox.root,
                             "worktree": worktree_branch,
                             "policy": ctx.policy.mode})
+    # Code exploration: the explorer agent has its tools by definition, any
+    # other agent only with --explore. For a spec without them this changes
+    # nothing and the loop is the plain one.
+    loop_class = AgentLoop
+    if args.mode == "single":
+        from harness import explorer
+        loop_class = explorer.setup(
+            ctx, spec, provider=router, model=primary_model,
+            loop_options=common, run_dir=run_dir, event_sink=logger,
+            index_dir=args.index_dir, turns=args.explorer_turns,
+            tokens=args.explorer_tokens)
     if args.dry_run:
         from harness.tools import get_tool_specs
         print("workdir       : {}".format(sandbox.root))
@@ -656,7 +696,7 @@ def main(argv=None):
             _dump_json(os.path.join(run_dir, "transcript.json"),
                        result.transcript)
         else:
-            loop = AgentLoop(router, primary_model, ctx,
+            loop = loop_class(router, primary_model, ctx,
                              system_prompt=spec.system_prompt or None,
                              allowed_tools=(list(spec.allowed_tools)
                                             if spec.allowed_tools is not None

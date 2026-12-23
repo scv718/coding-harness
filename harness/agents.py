@@ -383,6 +383,30 @@ class AgentSpec:
     output_dir: str = None               # file writes only below this folder
 
 
+EXPLORER_SYSTEM_PROMPT = """You are a code explorer working read-only inside a fixed working directory on {platform}. You answer one question about the code. You never change files or run commands.
+
+You know nothing about this code base beforehand. Your first reply must be a tool call, and you may name only files, classes and functions that a tool result has shown you.
+
+How to work:
+1. Start wide and cheap: code_map for the layout of a folder or file, find_definition for a name you know, search_files for text. Read a file (read_file with a line range) only once you know where to look.
+2. find_definition and find_references match names; they do not resolve types. Confirm what matters by reading the lines.
+3. When the question asks for every place or every case, one search is not enough: the same thing is usually written in more than one way (an annotation, a library call, a base class, a configuration entry). Search for each way you can think of.
+4. An interface, a caller or a setting is a step on the way, not the answer, when the question asks what does the work: follow it to the code that does.
+5. Stop as soon as the question is answered. Do not read whole large files.
+
+Reply in plain text:
+- The conclusion first, in a few sentences.
+- Then the evidence as a short list, every point with its location written as path:line (for example src/app/service.py:42). Cite only lines you have seen in a tool result.
+- Last, only if part of the question stays open: a line that starts with UNCONFIRMED: and says what.
+Do NOT call task_complete; just reply with the answer.
+""".format(platform=PLATFORM_NAME)
+
+# The code exploration tools, and the one that hands a question to an
+# explorer. Optional tools: an agent has them only when its scope names them.
+EXPLORE_TOOLS = ("code_map", "find_definition", "find_references")
+DELEGATE_TOOL = "ask_explorer"
+EXPLORE_MODES = ("tools", "delegate", "both")
+
 BUILTIN_SPECS = {
     "coding": AgentSpec(
         name="coding",
@@ -432,6 +456,17 @@ BUILTIN_SPECS = {
         max_turns=30,
         output_dir="output",
     ),
+    "explorer": AgentSpec(
+        name="explorer",
+        description="Read-only code exploration: search, code map, "
+                    "definitions and references; answers with path:line "
+                    "evidence.",
+        system_prompt=EXPLORER_SYSTEM_PROMPT,
+        allowed_tools=("read_file", "list_files", "search_files")
+        + EXPLORE_TOOLS,
+        completion=InteractiveCompletionPolicy(),
+        max_turns=20,
+    ),
 }
 
 EXTRA_SPECS = {}
@@ -462,19 +497,39 @@ def reviews_drafts(spec):
 
 
 def spec_with_options(spec, short_summary=False, guide=None,
-                      patch_review=False, checks=(), draft_dir=None):
+                      patch_review=False, checks=(), draft_dir=None,
+                      explore=None):
     """The spec with opt-in behaviour switched on for one run; the spec
     itself when nothing is asked for.
 
     short_summary and guide (a guide text that goes whole into the prompt)
     fit any agent. patch_review, checks and draft_dir belong to the review
-    step of a writing agent."""
+    step of a writing agent. explore ("tools", "delegate" or "both") adds the
+    code exploration tools, the tool that hands a question to an explorer,
+    or both, to an agent that has tools."""
     writer = reviews_drafts(spec)
     if (patch_review or checks or draft_dir) and not writer:
         raise ValueError("agent {!r} does not review a draft".format(spec.name))
-    if not (short_summary or guide or patch_review or checks or draft_dir):
+    if not (short_summary or guide or patch_review or checks or draft_dir
+            or explore):
         return spec
     changes = {}
+    if explore:
+        if explore not in EXPLORE_MODES:
+            raise ValueError("unknown exploration mode {!r}".format(explore))
+        delegates = explore in ("delegate", "both")
+        if delegates and spec.name == "explorer":
+            raise ValueError("the explorer agent cannot delegate to an "
+                             "explorer")
+        tools = (spec.allowed_tools if spec.allowed_tools is not None
+                 else tuple(s["name"] for s in get_tool_specs()))
+        if not tools:
+            raise ValueError("agent {!r} has no tools, so it cannot "
+                             "explore".format(spec.name))
+        wanted = (EXPLORE_TOOLS if explore in ("tools", "both") else ()) \
+            + ((DELEGATE_TOOL,) if delegates else ())
+        changes["allowed_tools"] = tuple(tools) + tuple(
+            name for name in wanted if name not in tools)
     prompt = spec.system_prompt or SYSTEM_PROMPT
     if writer:
         if prompt == WRITER_SYSTEM_PROMPT:
@@ -484,8 +539,9 @@ def spec_with_options(spec, short_summary=False, guide=None,
             short_summary=short_summary, inline_guide=bool(guide),
             patch_review=patch_review, checks=checks, draft_dir=draft_dir)
         if patch_review:
-            tools = (spec.allowed_tools if spec.allowed_tools is not None
-                     else tuple(s["name"] for s in get_tool_specs()))
+            tools = changes.get("allowed_tools", spec.allowed_tools)
+            if tools is None:
+                tools = tuple(s["name"] for s in get_tool_specs())
             if "edit_lines" not in tools:
                 changes["allowed_tools"] = tuple(tools) + ("edit_lines",)
     if short_summary:

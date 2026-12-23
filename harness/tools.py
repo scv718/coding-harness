@@ -339,17 +339,22 @@ def list_files(ctx, path=".", recursive=False, glob=None, repo=None):
     base = ctx.sandbox.resolve(path or ".", must_exist=True, repo=repo)
     if not os.path.isdir(base):
         raise ToolFailure("not a directory: {}".format(path))
+    from .fileset import name_filter
     out = []
     cap = 2000
-    if recursive:
+    wanted = name_filter(glob)
+    kinds = {}          # extension -> files passed over by glob
+    if recursive or (glob and "**" in glob):
         for dirpath, dirnames, filenames in os.walk(base):
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
             for fname in sorted(filenames):
                 full = os.path.join(dirpath, fname)
-                if glob and not fnmatch.fnmatch(fname, glob):
+                rel = os.path.relpath(full, base).replace(os.sep, "/")
+                if not wanted(rel):
+                    kind = os.path.splitext(fname)[1] or fname
+                    kinds[kind] = kinds.get(kind, 0) + 1
                     continue
-                rel = os.path.relpath(full, base)
-                out.append(rel.replace(os.sep, "/"))
+                out.append(rel)
                 if len(out) >= cap:
                     break
             if len(out) >= cap:
@@ -359,9 +364,17 @@ def list_files(ctx, path=".", recursive=False, glob=None, repo=None):
         for entry in sorted(os.listdir(base)):
             full = os.path.join(base, entry)
             label = entry + ("/" if os.path.isdir(full) and entry not in SKIP_DIRS else "")
-            if glob and not fnmatch.fnmatch(entry, glob):
+            if not wanted(entry):
+                kinds[label] = 0
                 continue
             out.append(label)
+    if not out and kinds:
+        # Not the same as an empty folder; say what is there instead.
+        there = sorted(kinds.items(), key=lambda item: (-item[1], item[0]))[:8]
+        return "(no matches for {!r}; there are: {}{})".format(
+            glob, ", ".join("{} {}".format(n, k) if n else k
+                            for k, n in there),
+            ", ..." if len(kinds) > 8 else "")
     if not out:
         return "(no matches)"
     return "\n".join(out)
@@ -382,51 +395,13 @@ def list_files(ctx, path=".", recursive=False, glob=None, repo=None):
           },
           "required": ["pattern"],
       })
-def search_files(ctx, pattern, path=".", glob=None, ignore_case=False, repo=None):
-    flags = re.IGNORECASE if ignore_case else 0
-    try:
-        rx = re.compile(pattern, flags)
-    except re.error as exc:
-        raise ToolFailure("invalid regex: {}".format(exc))
-    base = ctx.sandbox.resolve(path or ".", must_exist=True, repo=repo)
-    hits = []
-    scanned = 0
-    hit_cap = 150
-    for dirpath, dirnames, filenames in os.walk(base):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-        for fname in sorted(filenames):
-            if glob and not fnmatch.fnmatch(fname, glob):
-                continue
-            full = os.path.join(dirpath, fname)
-            scanned += 1
-            if scanned > 20000:
-                return "\n".join(hits + ["[stopped: scanned 20000 files]"])
-            try:
-                if os.path.getsize(full) > 1_000_000:
-                    continue
-                with open(full, "rb") as fh:
-                    raw = fh.read()
-            except OSError:
-                continue
-            try:
-                text = _decode_text(raw, ctx)[0]
-            except UndecodableText:
-                if b"\x00" in raw:
-                    continue
-                text = raw.decode("utf-8", errors="replace")
-            rel = os.path.relpath(full, base).replace(os.sep, "/")
-            for lineno, line in enumerate(text.splitlines(), 1):
-                if rx.search(line):
-                    line = line.strip()
-                    if len(line) > 300:
-                        line = line[:300] + "..."
-                    hits.append("{}:{}: {}".format(rel, lineno, line))
-                    if len(hits) >= hit_cap:
-                        return "\n".join(hits + [
-                            "[stopped: reached {} match cap]".format(hit_cap)])
-    if not hits:
-        return "no matches for {!r} (scanned {} files)".format(pattern, scanned)
-    return "\n".join(hits)
+def search_files(ctx, pattern, path=".", glob=None, ignore_case=False, repo=None,
+                 context=None, files_only=False, fixed=False):
+    # The last three are optional extras; they are part of the tool's
+    # definition only where the exploration features are on (search.FULL_SPEC).
+    from . import search
+    return search.run(ctx, pattern, path, glob, ignore_case, repo,
+                      context, files_only, fixed)
 
 
 @tool("write_file",
@@ -902,3 +877,8 @@ def _rel(ctx, abs_path):
         if not rel.startswith(".."):
             return rel.replace(os.sep, "/")
     return str(abs_path)
+
+
+# The exploration tools live in a module of their own; importing it here
+# puts them in the registry with the rest.
+from . import codetools  # noqa: E402,F401
