@@ -141,10 +141,10 @@ Planner·Reviewer는 글로 답하면 완료이고, Implementer는 `task_complet
 ```toml
 # workspace.toml
 [repos.core]
-path = 'D:\work\datanova\core'
+path = 'D:\work\my-project\core'
 access = "ro"
-[repos.lens]
-path = 'D:\work\datanova\services\lens'
+[repos.web]
+path = 'D:\work\my-project\services\web'
 access = "rw"
 ```
 `--workspace workspace.toml` 등록 후 도구에서 `repo="core"`로 읽기 접근.
