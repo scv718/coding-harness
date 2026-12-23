@@ -101,6 +101,7 @@ harness/
   loop.py             agent loop (max turns, timeout, compaction, checkpoint/resume)
   pipeline.py         Planner → Implementer → Reviewer (역할별 모델/도구 스코프)
   worktree.py         git worktree 격리 + 자동 커밋/머지 (python -m harness.worktree)
+  gitpath.py          git 실행 파일 찾기 (작업 폴더에 든 git.bat·git.exe는 쓰지 않음)
 server.py / ui.html   로컬 Web UI (아래 Web UI 절)
 selftest.py           오프라인 종합 셀프테스트 (네트워크 불필요)
 ```
@@ -111,7 +112,10 @@ selftest.py           오프라인 종합 셀프테스트 (네트워크 불필�
 `--worktree <name>`: 저장소 형제 위치에 `<repo>-worktrees/<name>` 워크트리를 만들고
 브랜치 `agent/<name>`에서 작업. 여러 lane이 같은 repo를 동시에 수정해도 충돌 없음.
 `--on-complete commit` 성공 시 자동 커밋(`__pycache__` 등은 제외),
-`--merge-after-success`면 메인 체크아웃으로 `--no-ff` 머지까지 수행.
+`--merge-after-success`면 메인 체크아웃으로 `--no-ff` 머지까지 수행(둘 다 `--worktree`가
+있어야 한다). 커밋이 실패하면(훅 거부 등) 머지하지 않고, 커밋이나 머지가 안 되면 실행을
+`finalize_failed`로 끝낸다(종료 코드 4). 작업은 워크트리와 브랜치에 그대로 남는다.
+메인 체크아웃에 끝내지 않은 머지·리베이스가 있으면 건드리지 않는다.
 수동 관리: `python -m harness.worktree add|list|remove|merge <repo> <name>`
 
 ### Checkpoint / Resume ★
@@ -125,11 +129,25 @@ python agent.py ... --resume runs\<run-id>\checkpoint.json
 도구 실행 도중에 끊긴 체크포인트는 결과 없는 tool call이 남는데, 재개할 때
 "중단됨" 결과를 채워 넣어 API가 거부하지 않게 한다.
 
+재개한 실행은 체크포인트를 자기 run 폴더에 쓰고, 이어받은 파일도 같은 상태로 맞춘다.
+max turns로 끝난 실행을 같은 `--max-turns`로 재개하면 그만큼의 턴을 새로 준다.
+chat은 `--mode chat --resume`으로 이어 가고(`--task`는 다음 질문이 된다), pipeline은
+재개할 수 없다. 다른 모드의 체크포인트를 주면 거부한다.
+
 ### Context 압축 ★
 누적 컨텍스트가 `--compact-chars`(기본 240k ≈ 60k token)를 넘으면 오래된 턴을
 모델 요약(GOAL/FILES/DECISIONS/FAILURES/TEST/NEXT)으로 치환하고 최근
 `--keep-messages`개만 유지. 안전한 대화 경계에서만 절단(tool 고아 방지).
-요약 실패 시 건너뛰고 계속 진행.
+과제 원문은 요약하지 않고 그대로 두며(압축 기준의 절반을 넘을 만큼 길 때만 요약),
+앞서 만든 요약은 다음 요약에 통째로 넘긴다. 요약에 쓴 토큰도 합계에 들어간다.
+요약 요청이 오류로 끝나면 건너뛰고 다음 턴에 다시 시도한다. 모델이 빈 요약을 내면
+(생각만 하다 답을 못 쓴 경우 등) 세 번까지 물어본 뒤, 그동안 부른 도구와 쓴 파일의
+목록으로 대신하고 경고를 남긴다.
+
+서버가 대화가 너무 길다고 거부하면(`context_length_exceeded` 등) 끝내지 않고 그 자리에서
+압축해 다시 보내고, 그래도 길면 오래된 도구 결과를 줄여 한 번 더 보낸다. 그 뒤로는 더
+일찍 압축한다. 크레딧·할당량 소진(`insufficient_quota` 등)은 기다려도 풀리지 않으므로
+재시도하지 않는다.
 
 ### Model Router / Fallback ★
 `--model A --fallback-models "B,C"`: A가 재시도 소진 후 죽으면 B, C 순서로 이어서
@@ -141,7 +159,9 @@ python agent.py ... --resume runs\<run-id>\checkpoint.json
 `--mode pipeline`. 각 역할은 독립 모델(`--planner-model` 등, 미지정 시 `--model`)과
 도구 스코프(planner=read-only, implementer=전체, reviewer=read+test)로 실행.
 Reviewer는 diff·테스트를 직접 확인하고 `VERDICT: LGTM|CHANGES_REQUIRED`를 남기며,
-CHANGES_REQUIRED면 이슈 목록을 Implementer에게 되돌려 `--review-rounds`회 반복.
+CHANGES_REQUIRED면 계획과 이슈 목록을 Implementer에게 되돌려 `--review-rounds`회 반복.
+한 줄로 적은 판정 중 마지막 것을 따르고, 판정이 없으면 CHANGES_REQUIRED로 보고 답을
+그대로 넘긴다.
 도구 스코프는 실행 시점에도 검사한다(목록에 없는 도구를 모델이 불러도 거부).
 Planner·Reviewer는 글로 답하면 완료이고, Implementer는 `task_complete`를
 호출해야 완료다.
@@ -173,8 +193,8 @@ ro 저장소에 대한 쓰기는 샌드박스가 거부한다(레포 복사/cont
   85%를 넘으면 압축한다(16384면 약 10400토큰). 최근 메시지는 그 절반까지만 원문으로
   남기고, 과제 원문은 작으면 요약하지 않고 그대로 둔다. `--compact-chars`를 직접
   주면 그 값이 우선한다.
-- **도구 출력**: 결과 하나가 압축 기준의 1/4을 넘으면 잘라서 돌려주고, 나눠 읽으라고
-  알린다.
+- **도구 출력**: 결과 하나는 압축 기준의 1/4까지다. `read_file`은 들어가는 줄까지만
+  보여 주고 다음에 읽을 위치를 알리며, 명령 출력은 가운데를 뺀다.
 - **토큰 수**: 토크나이저 없이 글자 수로 추정한다(ASCII 3자당 1토큰, 한글 등은 1자당
   1토큰으로 넉넉하게). 모델이 보고한 prompt 토큰 수로 매 턴 보정한다.
 - **초과 경고**: 보낸 대화가 창보다 길었거나 창이 가득 찼으면 stderr와
@@ -200,6 +220,8 @@ medium|high|max`로 조절한다(생각에 쓴 토큰도 `--max-tokens`에 포�
 
 - json 코드 블록이나 답변 전체가 `{"name": …, "arguments": …}`인 경우
   (`parameters`, OpenAI식 `tool_calls` 배열도 읽는다)
+- `<function=name><parameter=path>…</parameter></function>`(Qwen3-Coder 등),
+  `<invoke name="…">`, `[TOOL_CALLS]name[ARGS]{…}`, `<|python_tag|>{…}`
 - `<tool_call>{…}</tool_call>`, `<function=name>{…}</function>`
 - gemma식: tool_code 코드 블록의 `name(key="value")`,
   `<start_function_call>call:name{…}<end_function_call>`
@@ -273,9 +295,15 @@ python agent.py --workdir D:\docs\weekly --agent writer `
   `edit_lines`로 그 줄만 고친다. 그런 날짜가 없으면 검토 없이 끝난다. 날짜는 모델을
   부르지 않고 글자로 견준다: `2026. 12. 21.`, `12. 21.`, `12월 21일`, `2026-12-21`
   꼴을 같은 날짜로 보고, 연도는 근거가 그 날짜를 늘 다른 연도로 적었을 때만 짚는다.
-  초안의 `12/21`처럼 연도 없이 빗금으로 적은 것은 분수와 가릴 수 없어 보지 않는다.
-  날짜가 근거에 있기만 하면 짚지 않으므로, 맞는 날짜를 다른 일에 붙인 것은 잡지
-  못한다. `--patch-review`·`--review-checks`와 함께 쓰지 않는다.
+  근거에서는 `2026.12.21`, `26.12.21`, `12.21`, `Dec 21, 2026`, `21 December 2026`
+  꼴도 날짜로 읽는다. 초안의 `12/21`처럼 연도 없이 빗금으로 적은 것은 분수와,
+  `3.11.`처럼 연도·띄어쓰기·요일 없이 붙여 쓴 것은 절 번호·판 번호와 가릴 수 없어
+  보지 않는다. 근거에 '어제'·'내일'·'모레'·'이번 주'·'다음 주' 같은 말이 있으면
+  근거의 날짜에서 그 말이 가리킬 수 있는 날(내일이면 다음 날, 이번 주면 그 주의
+  월~일)은 짚지 않는다. 그만큼 그 범위 안의 틀린 날짜는 잡지 못한다. 근거는 합해서
+  20만 자까지 견주고, 끝까지 견주지 못한 파일이 있으면 돌려보낼 때 그 파일을
+  알린다. 날짜가 근거에 있기만 하면 짚지 않으므로, 맞는 날짜를 다른 일에 붙인 것은
+  잡지 못한다. `--patch-review`·`--review-checks`와 함께 쓰지 않는다.
 - `--keep-draft` — [writer] 첫 검토 직전의 초안을 `<run 폴더>/draft/<상대 경로>`에
   복사한다. 이미 있는 복사본은 덮어쓰지 않는다. 모델에 보내는 요청은 바뀌지 않는다.
   `--resume`으로 새 run 폴더에서 이어 가면 앞 실행의 `draft/`를 가져온다.
@@ -357,13 +385,20 @@ python agent.py --workdir D:\work\big-repo --explore both `
 안쪽 저장소는 파일 수만 한 줄로 알린다.
 깨졌거나 판이 다른 색인 파일은 지우고 다시 만든다. 1 MB를 넘는 파일, 바이너리,
 한 줄이 5000자를 넘는 생성·압축 코드는 개요를 뽑지 않고 건너뛴 것으로 센다.
+다른 프로그램이 잡고 있어 열지 못한 파일은 다음 갱신 때 다시 읽는다. 이름을
+유니코드로 풀 수 없는 파일은 색인에 넣지 않고 몇 개인지만 알린다. 줄 번호는
+`read_file`이 보여 주는 것과 같다(폼 피드 같은 글자도 줄바꿈으로 센다).
 
 **explorer 에이전트.** 도구는 `read_file`·`list_files`·`search_files`와 위 탐색 도구
 셋뿐이라 파일을 바꾸거나 명령을 실행하지 못한다. 답은 결론, `path:line` 근거, 확인
 못 한 것 순서로 쓰게 한다. 답에 적힌 `path:line`은 실제로 있는지 확인해서, 없는
 파일이나 줄 수를 넘는 위치에는 `[NOT FOUND: ...]`를 붙이고 끝에 확인 결과 한 줄을
-단다(위치가 있는지만 본다. 그 줄이 주장을 뒷받침하는지는 보지 않는다). 시작할 때
-언어별 파일 수, 많이 쓰는 라이브러리, 주요 폴더를 짧게 알려 준다. 라이브러리는
+단다(위치가 있는지만 본다. 그 줄이 주장을 뒷받침하는지는 보지 않는다).
+`a.py:3에서`처럼 뒤에 말이 붙은 것도 위치로 읽는다. 폴더 없이 이름만 적은 것은
+그런 확장자의 파일이 저장소에 하나도 없으면(`cache.internal:6379`) 위치로 세지
+않는다. 시작할 때 언어별 파일 수, 많이 쓰는 라이브러리, 주요 폴더를 짧게 알려
+준다. 이것을 만드는 시간(색인이 없으면 색인을 만드는 시간까지)은 `--timeout`에
+들어가고, 그 4분의 1까지만 쓴다. 라이브러리는
 Java·Python·JS/TS 파일의 import에서 센다(표준 라이브러리와 저장소 자신의 패키지는
 뺀다). 이것이 없으면 작은 모델은 익숙한 프레임워크라고 짐작하고 거기에만 있는
 이름을 찾는다. 다음과 같은 답은 이유를 붙여 돌려보낸다(합해서 3번까지):
@@ -376,8 +411,9 @@ Java·Python·JS/TS 파일의 import에서 센다(표준 라이브러리와 저�
 - 더 찾아보라고 돌려보냈는데 도구를 부르지 않고 다시 낸 답(한 번만). 하지 않은
   검색을 했다고 적는 일이 있다
 
-더 찾아보라고 돌려보낸 뒤 새 답 없이 끝나면(같은 호출 되풀이, 시간·턴 초과) 먼저 낸
-답을 쓰고 그렇게 됐다고 적는다. 이 동작은 셀프테스트로만 확인했다.
+더 찾아보라고 돌려보낸 뒤 새 답 없이 끝나면(같은 호출 되풀이, 시간·턴 초과, 빈 답,
+모델 쪽 오류) 먼저 낸 답을 쓰고 그렇게 됐다고 적는다. 이 동작은 셀프테스트로만
+확인했다.
 
 끝까지 코드를 보지 않으면 성공으로 치지 않고 `ungrounded`로 끝난다. 마지막 턴이거나
 남은 시간이 `--timeout`의 20% 아래면(맡긴 탐색은 토큰 한도를 넘겼을 때도) 도구를
@@ -413,6 +449,17 @@ TypeScript 컴파일러로 구해 이름과 줄 번호까지 맞춰 보았다. �
 | Python: 이 저장소 25개 파일 | 클래스·함수·메서드 588개, 누락 0·오검출 0 (`def`/`class` 줄로 대신하는 경로를 강제해도 같음) | 이름 30개·177줄, 누락 0·오검출 0 |
 | Java: 비공개 서버 저장소 두 곳 922개 파일 | 타입·메서드·생성자·필드·record 구성 요소 8677개, 누락 0·오검출 0 (메서드 안의 익명·로컬 클래스 멤버는 빼고 셈. 아래 한계) | 이름 800개·72346줄, 누락 0·오검출 0 |
 | TypeScript·Svelte: 비공개 프런트 144개 파일 | 함수·클래스·인터페이스와 그 멤버·타입·enum·최상위 변수 1951개. 누락은 따옴표로 쓴 인터페이스 속성(`'data-x'`) 11개와 `declare` 블록 이름 2개 | 이름 400개·8490줄, 누락 0. 더 나온 89줄은 `type`·`undefined`·`catch`를 이름으로 찾았을 때의 것 |
+
+표의 TypeScript 수치는 2026-12-22의 코드로 잰 것이다. 그 뒤 세미콜론을 쓰지 않는
+JavaScript·TypeScript에서 문자열·정규식·템플릿으로 끝난 줄 다음의 선언을 놓치거나
+앞 선언의 이름으로 올리던 것을 고쳤고(2026-12-23), 표의 저장소로는 다시 재지
+않았다. 대신 공개 npm 패키지의 `.js` 1215개로 고치기 전과 후의 결과를 견주었다.
+세미콜론을 쓰는 파일 582개(`;`로 끝나는 줄이 25% 이상)와 섞어 쓰는 57개는 결과가
+같았다. 쓰지 않는 576개(2% 미만) 중 135개에서 정의 389개가 새로 나오고 76개가
+빠졌다. 빠진 것 중 72개는 같은 줄의 같은 이름이 종류나 소속만 바뀌어 다시 나온
+것이고, 4개는 함수 안에서 문자열·정규식을 넣은 변수의 이름을 다음 줄 함수의
+이름으로 잘못 올리던 것이다. 앞뒤 결과끼리 견준 것이고, 세미콜론 없는 코드를
+컴파일러의 정답과 맞춰 보지는 않았다.
 
 텍스트 검색은 같은 저장소 세 곳에서 정규식 7개로 `git grep -P`와 파일별 건수를 맞춰
 보았고 모두 같았다.
@@ -490,14 +537,29 @@ Java 연결은 같은 저장소에서 인터페이스 → 구현 21건 중 21건
 ### Command permission policy
 셸 명령을 패턴 분류해 세 등급으로 처리:
 - **deny**: format/diskpart/shutdown/registry/service·user 조작, mkfs·`dd of=/dev/…`·reboot,
-  workdir 밖 경로(절대 경로, `..`, `~`) 대상 파괴 명령과 리다이렉션
-- **approval-required**: `git reset --hard`, push/rebase/clean, 패키지 install, 원격 스크립트 실행,
-  sudo, workdir 내 파괴 명령
-- **allow**: 나머지 (pytest, godot --headless, mvn test …)
+  workdir 밖 경로(절대 경로, `..`, `~`, `%USERPROFILE%`·`$HOME` 같은 경로 변수) 대상
+  파괴 명령·리다이렉션과, 밖으로 쓰는 복사·이동·쓰기 명령(cp, move, tee, mkdir 등)
+- **approval-required**: `git reset --hard`, push/rebase/clean, 패키지 install,
+  `mvn deploy`, 원격 스크립트 실행, sudo, workdir 내 파괴 명령(`find -delete`,
+  `rsync --delete` 포함)
+- **allow**: 나머지 (pytest, godot --headless, mvn clean install …)
+
+git은 `-C`, `-c`, `--no-pager` 같은 앞 옵션을 떼고 판정한다. 목록만 보는
+`git branch`·`git tag`는 승인이 필요 없다. 테스트 실행기·grep·커밋 메시지의 따옴표 안
+글자는 명령으로 보지 않는다(`pytest -k "rm or add"`).
+
+`--allow-command "npm ci"`(여러 번 가능, 서버에도 있음)는 그 명령과 뒤에 인자가 더 붙은
+것을 미리 승인한다. `&&`나 `|`로 다른 명령을 이은 줄은 빼고, deny는 풀리지 않는다.
+허용은 실행하는 사람만 정할 수 있고 프로젝트 파일로는 정할 수 없다.
 
 승인 모드: `--policy interactive`(콘솔 y/N)/`yolo`/`deny`. 지정하지 않으면
 콘솔이 붙어 있을 때 interactive, 아니면 deny.
 거부·미승인 시 모델에게 ERROR를 피드백해 다른 접근을 유도.
+
+명령의 출력은 모델로 가므로, 이름이 `KEY`·`TOKEN`·`SECRET`·`PASSWORD` 등으로 끝나거나
+값이 비밀번호가 든 주소인 환경 변수는 명령에 넘기지 않는다(시작할 때 뺀 이름을 알린다).
+이름과 값의 모양만 보므로 다 걸러 내지는 못한다. 빌드에 필요한 것은
+`HARNESS_PASS_ENV=NPM_TOKEN,...`으로 하네스를 띄울 때 정한다.
 
 ### Project profile
 워크디렉터의 `.project-agent.toml`:
@@ -508,8 +570,12 @@ env = { GODOT_BIN = "godot" }
 enforce_tests = true   # task_complete 시 test_commands 통과 강제
 fallback_encodings = ["cp949"]   # UTF-8이 아닌 파일을 읽을 때 시도할 인코딩(기본값)
 ```
-규칙 파일은 시스템 프롬프트에 주입되고, 테스트 게이트는 완료 선언을 가로채
+규칙 파일은 시스템 프롬프트에 주입되고(프로젝트 폴더 밖의 파일은 읽지 않는다),
+테스트 게이트는 완료 선언을 가로채
 실패 출력을 모델에 되돌려 "통과 전 완료"를 원천 차단한다. (`--no-test-gate` 해제)
+실패한 명령의 출력은 끝부분을 남긴다. `deny`에서 거부될 명령이 `test_commands`에 있으면
+끝까지 통과할 수 없으므로 시작하지 않고 알린다(`--allow-command`로 허용). Windows에서는
+여러 줄짜리 항목도 거부한다.
 
 ### Structured run artifacts & registry
 `runs/<run-id>/`에 `checkpoint.json`, `events.jsonl`(turn/tool/compaction 이벤트,
@@ -541,8 +607,22 @@ workspace 저장소 대상 지정 가능. 모든 출력은 `--max-output-chars`�
   프로세스까지 종료**하고 그때까지의 출력을 돌려준다. stdin은 연결하지 않으므로
   입력을 기다리는 명령은 바로 실패한다. 출력은 UTF-8이 아니면 콘솔 코드 페이지
   (한국어 Windows는 CP949)로 읽는다.
+- **Windows에서 여러 줄로 된 명령은 실행하지 않는다.** cmd.exe는 첫 줄만 돌리고 성공으로
+  끝내므로, `&&`로 잇거나 스크립트 파일로 만들라고 답한다.
+- **`read_file`은 알린 범위를 실제로 보여 준 범위에 맞춘다.** 한도를 넘으면 들어가는
+  줄까지만 보여 주고 다음 `offset`을 알린다. 명령 출력은 앞 1/4과 뒤 3/4을 남긴다.
+- **모르는 내용을 덮어쓰지 않는다.** `write_file`은 이미 있는 파일을 이 대화에서 읽지
+  않았거나, 일부만 읽었거나, 읽은 뒤에 다른 것이 고쳤으면 거부한다. `edit_lines`도 읽은
+  뒤 바뀐 파일은 거부한다. 있는 코드 파일을 고치면서 `// ... 나머지 코드 ...` 같은 줄을
+  새로 넣는 것도 거부한다(문서 파일은 보지 않는다).
+- **`git_diff`는 git이 아직 추적하지 않는 새 파일의 이름도 알린다.**
 - 같은 호출이 같은 결과로 3번 이어지고 작업 폴더도 그대로면 `tool_loop_stalled`로
-  멈춘다. 호출마다 파일이 바뀌면 멈추지 않는다.
+  멈춘다. 호출 2~4개를 번갈아 되풀이하는 것도 같게 본다. 두 번째에 한 번 경고하고,
+  호출마다 파일이 바뀌면 멈추지 않는다.
+- **길이 한도에서 잘린 답은 완성된 답으로 보지 않는다.** 다시 쓰게 하고(두 번까지), 그래도
+  잘리면 끝에 잘렸다고 적는다. 인자가 잘린 도구 호출은 실행하지 않는다.
+- 파일을 쓰거나 명령을 돌린 뒤 `task_complete` 없이 글로만 끝났다고 세 번 답하면, 완료
+  검사를 거쳐 완료로 끝낸다.
 - **`list_files`·`search_files`의 `glob`은 `/`가 있으면 경로에 맞춘다.** `**/`는 폴더
   몇 단계든(없어도) 맞는다. `list_files`는 맞는 것이 없으면 그 폴더에 어떤 파일이
   있는지 알려 준다.
@@ -594,6 +674,7 @@ workspace 저장소 대상 지정 가능. 모든 출력은 `--max-output-chars`�
 | `--cmd-timeout` | 120 | run_command 기본 시간 제한 초 (최대 600) |
 | `--variant low/high/max` | - | reasoning.effort 힌트 |
 | `--policy` | auto | interactive(콘솔)/yolo/deny |
+| `--allow-command` | - | 미리 승인할 명령 (여러 번 가능) |
 | `--compact-chars` / `--keep-messages` | 240000(또는 `--num-ctx` 기준) / 12 | compaction 임계/보존량 |
 | `--no-checkpoint` / `--resume` | - | 체크포인트 제어 |
 
@@ -609,6 +690,10 @@ workspace 저장소 대상 지정 가능. 모든 출력은 `--max-output-chars`�
 - Reviewer는 테스트를 돌려야 해서 `run_command`를 갖는다. 파일 도구로는 못 쓰지만
   셸 명령으로는 쓸 수 있으므로 "읽기 전용"은 파일 도구 기준이다.
 - policy는 best-effort 패턴 매칭이며 우회 가능성이 있다(예: 간접 실행).
+- 명령이 뒤에 남긴 백그라운드 프로세스는 Windows에서 정리되지 않을 수 있고, 명령 출력은
+  자르기 전에 메모리에 모두 올라온다.
+- `--timeout`은 모델 응답을 기다리는 동안에는 재지 않는다. 응답 하나의 한도는
+  `--request-timeout`과 `--retries`가 정한다.
 
 ### Web UI (Session 중심, stdlib 전용)
 
@@ -616,7 +701,7 @@ CLI를 대체하지 않는 얇은 운영 GUI. 의존성 추가 없음.
 
 ```powershell
 python server.py --port 8765 --allow-root D:\game --allow-root D:\work
-# 출력된 URL(랜덤 토큰 포함)을 브라우저로 열기
+# 출력된 URL(랜덤 토큰 포함)을 브라우저로 열기. 토큰 없는 주소로는 아무것도 할 수 없다
 
 # 사내·로컬 모델로 띄우기 (모델 주소는 서버를 띄울 때만 정할 수 있다)
 python server.py --allow-root D:\work --provider ollama `
@@ -624,7 +709,8 @@ python server.py --allow-root D:\work --provider ollama `
 ```
 
 `--runs-dir`로 실행 기록 위치를 바꿀 수 있다(기본: 스크립트 옆 `runs/`).
-`--num-ctx`와 `--workspace`도 서버를 띄울 때 정하며 모든 세션에 적용된다.
+`--num-ctx`, `--workspace`, `--allow-command`도 서버를 띄울 때 정하며 모든 세션에
+적용된다.
 
 **Session = Run.** 왼쪽 sidebar(RUNNING / CHAT / DONE / FAILED 그룹)에서 세션을
 고르면 오른쪽에 다음이 열린다:
@@ -638,9 +724,13 @@ python server.py --allow-root D:\work --provider ollama `
   - **Events** — events.jsonl 구조화 로그
 - 하단 프롬프트 입력: **실행 중인 세션에 추가 지시 전송** — 런타임의 inbox
   (`runs/<id>/inbox.jsonl`)에 큐잉되고, 에이전트는 턴 경계에서 잠금 걸고
-  원자적으로 소비해 대화에 `[USER INSTRUCTION]`으로 주입한다 (유실 없음)
+  원자적으로 소비해 대화에 `[USER INSTRUCTION]`으로 주입한다. 마지막 턴이 도는 동안
+  보낸 지시가 있으면 끝내지 않고 이어서 처리한다(턴 한도에 닿은 경우는 제외)
 - Controls: Stop(graceful→force) / Resume(checkpoint) / Retry(fresh) /
-  Copy result
+  Copy result. 강제로 멈췄거나 죽은 세션도 체크포인트가 있으면 Resume이 나온다.
+  실행 중이거나 이미 이어서 돌고 있는 세션, 사용 중인 워크트리에는 새로 시작하지 않는다
+- 시작하지 못한 세션도 목록에 FAILED로 남고 콘솔의 마지막 줄이 이유로 보인다
+- chat 세션은 처음 준 질문에만 답한다(추가 지시·Resume 없음). 이어 가려면 CLI를 쓴다
 - 파이프라인 세션은 Conversation에 단계(PHASE) 구분이 들어가고, 실행 중 지시는
   그때 돌고 있는 단계가 받는다.
 
@@ -654,7 +744,9 @@ Home(⌂)에는 Active/Completed/Failed 카운트와 모델별 토큰 사용률,
 경로다(UI에 실행 로직 없음).
 
 보안: 127.0.0.1 바인드 + 랜덤 토큰 + **Host 루프백 검증**(DNS rebinding 방어)
-+ CORS 차단 + allow-root/model/policy/mode 서버 측 검증. 웹 API에는 임의
++ CORS 차단 + allow-root/model/policy/mode 서버 측 검증. 토큰은 서버가 출력한 주소에만
+있고 페이지에는 들어 있지 않다(브라우저는 그 탭에만 보관한다). `--allowed-models`는
+fallback과 pipeline 역할별 모델에도 적용된다. 웹 API에는 임의
 셸 실행 endpoint가 없으며 서버의 직접 exec는 고정된 read-only `git diff` 하나뿐이다.
 모든 tool 실행은 Agent Runtime 프로세스 내부에서만 발생한다.
 
@@ -701,8 +793,12 @@ register_spec(AgentSpec(
 
 ## 검증 상태 (2026-12-23)
 
-- `python selftest.py` — **130/130 통과**
+- `python selftest.py` — **182/182 통과**
   (Windows: Python 3.10 · 3.11 · 3.14, Linux(WSL Ubuntu): Python 3.14)
+- 안전장치와 실행 루프(명령 정책, 덮어쓰기 거부, 읽은 범위, 완료 검사, 길이 초과·잘린
+  답·빈 요약 처리, 반복 감지, 이어하기, 워크트리 마감, 웹 서버)는 셀프테스트와 각본대로
+  답하는 로컬 서버로만 확인했다. 실제 모델에서 이런 일이 얼마나 자주 생기고 고친 것이
+  성공률을 얼마나 올리는지는 재지 않았다.
 - 코드 탐색은 셀프테스트의 작은 합성 예와 각본대로 답하는 로컬 서버로 확인했다:
   검색 범위 보고, 언어별 개요, 색인 갱신·손상 복구·동시 사용, 정의·참조·연결,
   explorer 실행과 인용 위치 확인, 위임(답만 돌아옴, 한 단계, 합계에 더해지는
@@ -714,7 +810,9 @@ register_spec(AgentSpec(
 - 옵션을 모두 끈 요청이 옵션이 없던 코드와 같은지: 요청을 기록하는 로컬 서버로
   coding · implementer · planner · reviewer · chat · pipeline · writer(workspace
   지침 있음/없음, 압축이 일어나는 경우)를 양쪽 코드로 돌려 요청 본문이 모두 같음을
-  확인했다. `--keep-draft`만 켠 writer도 같다.
+  확인했다. `--keep-draft`만 켠 writer도 같다. 그 뒤(2026-12-23) 일부러 바꾼 것은 두
+  가지다. 파일을 쓴 뒤 글로만 답했을 때의 안내 문구, 그리고 reviewer에게 주는 과제에
+  더한 쓴 파일 목록이다.
 - writer 옵션(`--short-summary` · `--guide` · `--patch-review` · `--review-checks` ·
   `--keep-draft`)은 각본대로 답하는 로컬 서버로 확인한 뒤, 12B 모델(Ollama,
   `num_ctx` 16384)로 업무 문서 9건을 2번씩 써서 옵션 없는 writer와 견주었다. 옵션을
